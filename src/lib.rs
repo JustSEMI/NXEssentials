@@ -45,7 +45,6 @@ type UuidKey = (u64, u64);
 
 const PLUGIN_AUTHOR: &str = "JustSEMI";
 const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PLUGIN_BUILD: u32 = 2;
 
 const PERM_USE: &str = "nxessentials:use";
 const PERM_VIP_HOMES: &str = "nxessentials:homes.vip";
@@ -173,8 +172,18 @@ fn bold_text(text: &str, color: RgbColor) -> TextComponent {
     TextComponent::text(text).color_rgb(color).bold(true).italic(false)
 }
 
+fn prefix_badge() -> TextComponent {
+    let prefix = current_config().prefix;
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        TextComponent::text("").italic(false)
+    } else {
+        bold_text(&format!("{trimmed} "), COLOR_ACCENT)
+    }
+}
+
 fn nx_badge(symbol: &str, sym_color: RgbColor) -> TextComponent {
-    bold_text("[NX] ", COLOR_ACCENT)
+    prefix_badge()
         .add_child(bold_text(symbol, sym_color))
         .add_child(rgb_text(" ", COLOR_MUTED))
 }
@@ -200,7 +209,7 @@ fn nx_divider() -> TextComponent {
 }
 
 fn nx_header(title: &str) -> TextComponent {
-    bold_text("[NX] ", COLOR_ACCENT)
+    prefix_badge()
         .add_child(rgb_text("» ", COLOR_MUTED))
         .add_child(bold_text(title, COLOR_CREAM))
 }
@@ -2404,9 +2413,7 @@ struct EssVersionCmd;
 impl CommandHandler for EssVersionCmd {
     async fn handle(&self, sender: CommandSender, _server: Server, _args: ConsumedArgs) -> std::result::Result<i32, CommandError> {
         let cfg = current_config();
-        sender.send_message(nx_header(&format!(
-            "NXEssentials v{PLUGIN_VERSION} (build {PLUGIN_BUILD})"
-        )));
+        sender.send_message(nx_header(&format!("NXEssentials v{PLUGIN_VERSION}")));
         sender.send_message(
             rgb_text("  ", COLOR_MUTED)
                 .add_child(rgb_text(
@@ -2428,9 +2435,7 @@ impl CommandHandler for EssHelpCmd {
     async fn handle(&self, sender: CommandSender, _server: Server, _args: ConsumedArgs) -> std::result::Result<i32, CommandError> {
         let cfg = current_config();
         sender.send_message(nx_divider());
-        sender.send_message(nx_header(&format!(
-            "NXEssentials v{PLUGIN_VERSION} (build {PLUGIN_BUILD})"
-        )));
+        sender.send_message(nx_header(&format!("NXEssentials v{PLUGIN_VERSION}")));
         let groups: [(&str, &str); 5] = match cfg.lang {
             Lang::En => [
                 ("Homes", "/sethome [name] • /home [name] • /delhome <name> • /homes"),
@@ -3084,7 +3089,7 @@ impl Plugin for NxEssentialsPlugin {
 
         start_tick_task();
         info!(
-            "NXEssentials v{PLUGIN_VERSION} (build {PLUGIN_BUILD}) by {PLUGIN_AUTHOR} loaded (requires NXCore; homes, warps, spawn, RTP, TPA, utilities). Run /nxessentials help in-game."
+            "NXEssentials v{PLUGIN_VERSION} by {PLUGIN_AUTHOR} loaded (requires NXCore; homes, warps, spawn, RTP, TPA, utilities). Run /nxessentials help in-game."
         );
         Ok(())
     }

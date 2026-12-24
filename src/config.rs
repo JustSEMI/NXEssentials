@@ -144,6 +144,7 @@ fn parse_string_array(raw: &str) -> Vec<String> {
 pub struct EssentialsConfig {
     pub config_version: u32,
     pub lang: Lang,
+    pub prefix: String,
     pub sounds_enabled: bool,
     pub warmup_secs: u64,
     pub cancel_on_move: bool,
@@ -185,6 +186,7 @@ impl Default for EssentialsConfig {
         Self {
             config_version: CONFIG_VERSION,
             lang: Lang::En,
+            prefix: "[Ess]".into(),
             sounds_enabled: true,
             warmup_secs: 3,
             cancel_on_move: true,
@@ -244,6 +246,7 @@ impl EssentialsConfig {
              config_version = {}\n\
              # Language: \"en\" (English, default) or \"id\" (Indonesian)\n\
              lang = \"{}\"\n\
+             prefix = \"{}\"\n\
              sounds_enabled = {}\n\
              \n\
              [teleport]\n\
@@ -294,6 +297,7 @@ impl EssentialsConfig {
              spawn_on_respawn_without_bed = {}\n",
             self.config_version,
             self.lang.as_str(),
+            escape_toml_string(&self.prefix),
             self.sounds_enabled,
             self.warmup_secs,
             self.cancel_on_move,
@@ -357,6 +361,9 @@ impl EssentialsConfig {
                     if let Some(l) = Lang::parse(val) {
                         self.lang = l;
                     }
+                }
+                ("general", "prefix") => {
+                    self.prefix = strip_quotes(val);
                 }
                 ("general", "sounds_enabled") => {
                     if let Ok(v) = val.parse::<bool>() {

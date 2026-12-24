@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0 - 2026-12-25
+- Made chat `prefix` configurable in `config.toml` (default `"[Ess]"`, removing hardcoded `"[NX]"`).
+- Switched releases from build-number tags (`vX.Y.Z-build.N`) to semantic version tags (`vX.Y.Z`).
+
 ## v0.1.0 (build 2)
 - Upgraded all chat, actionbar, and title notifications to match the NX Suite visual style (`[NX]` prefix badge, status glyphs `✔`/`✖`/`✦`/`»`, bold highlighted names/coords, divider frames).
 - Added warmup countdown progress pips (`▪`/`▫`) in the actionbar with ascending tick audio feedback.
