@@ -9,15 +9,26 @@ Essential SMP commands for **Pumpkin `0.3.0+`** (requires `NXCore`).
 - **TPA**: `/tpa`, `/tpahere`, `/tpaccept [player]`, `/tpdeny [player]`, `/tpcancel`
 - **Back**: `/back` (previous teleport or death location)
 - **Messaging & Info**: `/pm`, `/r` (`/reply`), `/afk`, `/ping`, `/seen`, `/near`, `/rules`
-- **Utilities**: `/ec` (`/enderchest`), `/trash` (`/disposal`), `/hat`
-- **Staff Utilities** (`nxessentials:utility`): `/heal`, `/feed`, `/fly`, `/god`, `/speed <1-10>`, `/repair`, `/nick <name|reset>`, `/gms`, `/gmc`, `/gma`, `/gmsp`
+- **Tools**: `/ec` (`/enderchest`), `/trash` (`/disposal`), `/hat`
+- **Economy** (`[economy]` in `config.toml`, stored in `balances.tsv`): `/balance [player]` (`/bal`, `/money`), `/pay <player> <amount>`, `/baltop [page]` (`/moneytop`), `/eco give|take|set|reset <player> [amount]`
+- **Ranks** (`nxessentials:rank`, stored in `ranks.toml` and `player_ranks.tsv`): `/rank` manages prefixes shown before player names in chat and tablist (supports `&`, `&#RRGGBB`, `<gradient:#A:#B>`, and `<rainbow>`), wildcard allow/deny permissions (evaluated via `PlayerPermissionCheckEvent`), and per-rank overrides (`max_homes`, `warmup`, `rtp_cooldown`, `home_cooldown`, `spawn_cooldown`, `warp_cooldown`, `back_cooldown`, `tpa_cooldown`, `heal_cooldown`, `feed_cooldown`)
+- **Additional utilities** (individual permissions): `/heal`, `/feed`, `/fly`, `/god`, `/speed <1-10>`, `/repair`, `/nick <name|reset>`, `/gms`, `/gmc`, `/gma`, `/gmsp`
+
+## Ranks
+- `/rank list` | `/rank info <rank>` | `/rank create <rank> [prefix]` | `/rank delete <rank>`
+- `/rank setprefix <rank> <prefix|none>` | `/rank setpriority <rank> <num>` | `/rank default <rank>`
+- `/rank set <rank> <option> <value|default>`
+- `/rank perm add|deny|remove <rank> <node>` | `/rank perm list <rank>`
+- `/rank user <player> set <rank>` | `/rank user <player> clear` | `/rank user <player> info`
 
 ## Permissions
-- `nxessentials:use` (Allow): core player commands
-- `nxessentials:homes.vip` (OP 2): expanded home limit (`vip_max_homes`)
-- `nxessentials:bypass` (OP 2): skip teleport warmups and cooldowns
-- `nxessentials:utility` (OP 2): staff utility commands
-- `nxessentials:admin` (OP 2): `/setspawn`, `/setwarp`, `/delwarp`, `/nxessentials admin reload`, and targeting other players
+Every command registers its own `nxessentials:<node>` permission, with defaults configured under `[permissions]` in `config.toml` (`"allow"`, `"deny"`, or `"op:0"`..`"op:4"`). Changes to `[permissions]` apply after a server restart.
+
+- Player commands (default `"allow"`): `sethome`, `home`, `delhome`, `homes`, `spawn`, `warp`, `warps`, `rtp`, `back`, `tpa`, `tpahere`, `tpaccept`, `tpdeny`, `tpcancel`, `balance`, `balance.others`, `pay`, `baltop`, `pm`, `reply`, `afk`, `ping`, `ping.others`, `seen`, `near`, `rules`, `enderchest`, `trash`, `hat`
+- Utility commands (default `"op:2"`): `heal`, `heal.others`, `feed`, `feed.others`, `fly`, `fly.others`, `god`, `god.others`, `speed`, `repair`, `nick`, `gamemode.survival`, `gamemode.creative`, `gamemode.adventure`, `gamemode.spectator`, `gamemode.others`
+- Server and limit nodes (default `"op:2"`): `help`, `eco`, `homes.vip`, `bypass`, `rank`, `setspawn`, `setwarp`, `delwarp`, `reload`, `admin`
+
+Note: `.others` nodes require the base command node too (for example, `heal.others` requires `heal`). Setting a node to `"deny"` or an OP level above `admin` excludes it from `nxessentials:admin` children.
 
 ## Build
 ```bash

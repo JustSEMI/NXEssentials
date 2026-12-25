@@ -1,6 +1,55 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_TPA_PER_SENDER: usize = 5;
+const MAX_TPA_PER_TARGET: usize = 10;
+const MAX_WORLD_COORD: f64 = 30_000_000.0;
+const MIN_WORLD_Y: f64 = -2048.0;
+const MAX_WORLD_Y: f64 = 2048.0;
+
+fn valid_coords(x: f64, y: f64, z: f64) -> bool {
+    x.is_finite()
+        && y.is_finite()
+        && z.is_finite()
+        && x.abs() <= MAX_WORLD_COORD
+        && z.abs() <= MAX_WORLD_COORD
+        && (MIN_WORLD_Y..=MAX_WORLD_Y).contains(&y)
+}
+
+fn norm_yaw(yaw: f32) -> f32 {
+    if !yaw.is_finite() {
+        0.0
+    } else if yaw.abs() <= 360.0 {
+        yaw
+    } else {
+        ((yaw + 180.0).rem_euclid(360.0)) - 180.0
+    }
+}
+
+fn norm_pitch(pitch: f32) -> f32 {
+    if pitch.is_finite() {
+        pitch.clamp(-90.0, 90.0)
+    } else {
+        0.0
+    }
+}
+
+fn is_bidi_or_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Location {
@@ -54,8 +103,20 @@ pub fn normalize_key(raw: &str) -> Result<String, &'static str> {
 
 pub fn clean_nick(raw: &str, max_visible_len: usize) -> Option<String> {
     let cleaned = sanitize_field(raw.trim());
-    if cleaned.is_empty() {
+    if cleaned.is_empty() || cleaned.len() > max_visible_len.saturating_mul(8).saturating_add(32) {
         return None;
+    }
+    if cleaned.chars().any(|c| c == '§' || is_bidi_or_control(c)) {
+        return None;
+    }
+    let mut chars = cleaned.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&'
+            && let Some(&next) = chars.peek()
+            && next.eq_ignore_ascii_case(&'k')
+        {
+            return None;
+        }
     }
     let visible = visible_nick_len(&cleaned);
     if visible == 0 || visible > max_visible_len {
@@ -118,12 +179,26 @@ fn atomic_write(data_dir: &Path, filename: &str, body: &str) -> Result<(), Strin
     {
         return Err(format!("failed to create data folder: {err}"));
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
     let target = data_dir.join(filename);
-    let tmp = data_dir.join(format!("{filename}.tmp"));
-    fs::write(&tmp, body).map_err(|err| format!("failed to write {filename}.tmp: {err}"))?;
-    if fs::rename(&tmp, &target).is_err() {
-        fs::write(&target, body).map_err(|err| format!("failed to write {filename}: {err}"))?;
+    let tmp = data_dir.join(format!(".{filename}.{nanos}.{seq}.tmp"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {err}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to replace {}: {err}", target.display()));
     }
     Ok(())
 }
@@ -139,6 +214,14 @@ pub fn serialize_homes(homes: &HomesMap) -> String {
         names.sort_unstable();
         for name in names {
             let loc = &homes[owner][name];
+            if !loc.x.is_finite()
+                || !loc.y.is_finite()
+                || !loc.z.is_finite()
+                || !loc.yaw.is_finite()
+                || !loc.pitch.is_finite()
+            {
+                continue;
+            }
             out.push_str(&format!(
                 "{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.2}\t{:.2}\n",
                 sanitize_field(owner),
@@ -147,8 +230,8 @@ pub fn serialize_homes(homes: &HomesMap) -> String {
                 loc.x,
                 loc.y,
                 loc.z,
-                loc.yaw,
-                loc.pitch,
+                norm_yaw(loc.yaw),
+                norm_pitch(loc.pitch),
             ));
         }
     }
@@ -171,7 +254,7 @@ pub fn parse_homes(text: &str) -> HomesMap {
         let Ok(z) = cols[5].parse::<f64>() else { continue };
         let yaw = cols[6].parse::<f32>().unwrap_or(0.0);
         let pitch = cols[7].parse::<f32>().unwrap_or(0.0);
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        if !valid_coords(x, y, z) {
             continue;
         }
         let owner = cols[0].to_ascii_lowercase();
@@ -183,8 +266,8 @@ pub fn parse_homes(text: &str) -> HomesMap {
                 x,
                 y,
                 z,
-                yaw: if yaw.is_finite() { yaw } else { 0.0 },
-                pitch: if pitch.is_finite() { pitch } else { 0.0 },
+                yaw: norm_yaw(yaw),
+                pitch: norm_pitch(pitch),
             },
         );
     }
@@ -209,6 +292,14 @@ pub fn serialize_warps(warps: &WarpsMap) -> String {
     let mut out = String::new();
     for name in names {
         let loc = &warps[name];
+        if !loc.x.is_finite()
+            || !loc.y.is_finite()
+            || !loc.z.is_finite()
+            || !loc.yaw.is_finite()
+            || !loc.pitch.is_finite()
+        {
+            continue;
+        }
         out.push_str(&format!(
             "{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.2}\t{:.2}\n",
             sanitize_field(name),
@@ -216,8 +307,8 @@ pub fn serialize_warps(warps: &WarpsMap) -> String {
             loc.x,
             loc.y,
             loc.z,
-            loc.yaw,
-            loc.pitch,
+            norm_yaw(loc.yaw),
+            norm_pitch(loc.pitch),
         ));
     }
     out
@@ -240,7 +331,7 @@ pub fn parse_warps(text: &str) -> WarpsMap {
         let Ok(z) = cols[4].parse::<f64>() else { continue };
         let yaw = cols[5].parse::<f32>().unwrap_or(0.0);
         let pitch = cols[6].parse::<f32>().unwrap_or(0.0);
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        if !valid_coords(x, y, z) {
             continue;
         }
         out.insert(
@@ -250,8 +341,8 @@ pub fn parse_warps(text: &str) -> WarpsMap {
                 x,
                 y,
                 z,
-                yaw: if yaw.is_finite() { yaw } else { 0.0 },
-                pitch: if pitch.is_finite() { pitch } else { 0.0 },
+                yaw: norm_yaw(yaw),
+                pitch: norm_pitch(pitch),
             },
         );
     }
@@ -269,14 +360,17 @@ pub fn save_warps(data_dir: &Path, warps: &WarpsMap) -> Result<(), String> {
 }
 
 pub fn serialize_spawn(loc: &Location) -> String {
+    let x = if loc.x.is_finite() { loc.x } else { 0.0 };
+    let y = if loc.y.is_finite() { loc.y } else { 64.0 };
+    let z = if loc.z.is_finite() { loc.z } else { 0.0 };
     format!(
         "{}\t{:.4}\t{:.4}\t{:.4}\t{:.2}\t{:.2}\n",
         sanitize_field(&loc.world),
-        loc.x,
-        loc.y,
-        loc.z,
-        loc.yaw,
-        loc.pitch,
+        x,
+        y,
+        z,
+        norm_yaw(loc.yaw),
+        norm_pitch(loc.pitch),
     )
 }
 
@@ -294,7 +388,7 @@ pub fn parse_spawn(text: &str) -> Option<Location> {
     let z = cols[3].parse::<f64>().ok()?;
     let yaw = cols[4].parse::<f32>().unwrap_or(0.0);
     let pitch = cols[5].parse::<f32>().unwrap_or(0.0);
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+    if !valid_coords(x, y, z) {
         return None;
     }
     Some(Location {
@@ -302,8 +396,8 @@ pub fn parse_spawn(text: &str) -> Option<Location> {
         x,
         y,
         z,
-        yaw: if yaw.is_finite() { yaw } else { 0.0 },
-        pitch: if pitch.is_finite() { pitch } else { 0.0 },
+        yaw: norm_yaw(yaw),
+        pitch: norm_pitch(pitch),
     })
 }
 
@@ -317,6 +411,16 @@ pub fn save_spawn(data_dir: &Path, loc: &Location) -> Result<(), String> {
     atomic_write(data_dir, "spawn.tsv", &serialize_spawn(loc))
 }
 
+pub fn load_hub(data_dir: &Path) -> Option<Location> {
+    fs::read_to_string(data_dir.join("hub.tsv"))
+        .ok()
+        .and_then(|s| parse_spawn(&s))
+}
+
+pub fn save_hub(data_dir: &Path, loc: &Location) -> Result<(), String> {
+    atomic_write(data_dir, "hub.tsv", &serialize_spawn(loc))
+}
+
 pub type SeenMap = HashMap<String, SeenRecord>;
 
 pub fn serialize_seen(map: &SeenMap) -> String {
@@ -325,6 +429,9 @@ pub fn serialize_seen(map: &SeenMap) -> String {
     let mut out = String::new();
     for k in keys {
         let r = &map[k];
+        let x = if r.x.is_finite() { r.x } else { 0.0 };
+        let y = if r.y.is_finite() { r.y } else { 0.0 };
+        let z = if r.z.is_finite() { r.z } else { 0.0 };
         out.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{}\n",
             sanitize_field(&r.username_lower),
@@ -332,9 +439,9 @@ pub fn serialize_seen(map: &SeenMap) -> String {
             sanitize_field(&r.uuid_hex),
             r.last_seen,
             sanitize_field(&r.world),
-            r.x,
-            r.y,
-            r.z,
+            x,
+            y,
+            z,
             sanitize_field(&r.nick),
         ));
     }
@@ -367,9 +474,9 @@ pub fn parse_seen(text: &str) -> SeenMap {
                 uuid_hex: cols[2].to_string(),
                 last_seen: cols[3].parse::<u64>().unwrap_or(0),
                 world: cols[4].to_string(),
-                x: if x.is_finite() { x } else { 0.0 },
-                y: if y.is_finite() { y } else { 0.0 },
-                z: if z.is_finite() { z } else { 0.0 },
+                x: if valid_coords(x, y, z) { x } else { 0.0 },
+                y: if valid_coords(x, y, z) { y } else { 0.0 },
+                z: if valid_coords(x, y, z) { z } else { 0.0 },
                 nick: cols[8].to_string(),
             },
         );
@@ -406,7 +513,7 @@ impl Cooldowns {
             return;
         }
         self.entries
-            .insert((uuid_hex.to_string(), bucket.to_string()), now + secs);
+            .insert((uuid_hex.to_string(), bucket.to_string()), now.saturating_add(secs));
     }
 
     pub fn prune(&mut self, now: u64) {
@@ -439,10 +546,37 @@ impl TpaQueue {
         self.requests.retain(|r| r.expires_at > now);
     }
 
-    pub fn push(&mut self, req: TpaRequest) {
-        self.requests
-            .retain(|r| !(r.from_uuid_hex == req.from_uuid_hex && r.to_uuid_hex == req.to_uuid_hex));
+    pub fn push(&mut self, req: TpaRequest, now: u64) -> Result<(), &'static str> {
+        self.prune(now);
+        if let Some(existing) = self
+            .requests
+            .iter()
+            .position(|r| r.from_uuid_hex == req.from_uuid_hex && r.to_uuid_hex == req.to_uuid_hex)
+        {
+            if self.requests[existing].kind != req.kind {
+                return Err("different_kind");
+            }
+            self.requests[existing] = req;
+            return Ok(());
+        }
+        let sender_count = self
+            .requests
+            .iter()
+            .filter(|r| r.from_uuid_hex == req.from_uuid_hex)
+            .count();
+        if sender_count >= MAX_TPA_PER_SENDER {
+            return Err("sender_cap");
+        }
+        let target_count = self
+            .requests
+            .iter()
+            .filter(|r| r.to_uuid_hex == req.to_uuid_hex)
+            .count();
+        if target_count >= MAX_TPA_PER_TARGET {
+            return Err("target_cap");
+        }
         self.requests.push(req);
+        Ok(())
     }
 
     pub fn take_for_target(
@@ -469,6 +603,15 @@ impl TpaQueue {
     pub fn clear_player(&mut self, uuid_hex: &str) {
         self.requests
             .retain(|r| r.from_uuid_hex != uuid_hex && r.to_uuid_hex != uuid_hex);
+    }
+
+    pub fn incoming_senders(&mut self, to_uuid_hex: &str, now: u64) -> Vec<String> {
+        self.prune(now);
+        self.requests
+            .iter()
+            .filter(|r| r.to_uuid_hex == to_uuid_hex)
+            .map(|r| r.from_name.clone())
+            .collect()
     }
 }
 
@@ -555,8 +698,9 @@ fn bare_block_name(name: &str) -> &str {
 }
 
 pub fn is_hazard_block(block_name: &str) -> bool {
+    let lower = block_name.trim().to_ascii_lowercase();
     matches!(
-        bare_block_name(block_name),
+        bare_block_name(&lower),
         "lava"
             | "flowing_lava"
             | "water"
@@ -573,6 +717,12 @@ pub fn is_hazard_block(block_name: &str) -> bool {
             | "cobweb"
             | "pointed_dripstone"
             | "bubble_column"
+            | "end_portal"
+            | "nether_portal"
+            | "end_gateway"
+            | "lava_cauldron"
+            | "big_dripleaf"
+            | "scaffolding"
     )
 }
 
@@ -603,6 +753,9 @@ pub fn moved_beyond(start: (f64, f64, f64), now: (f64, f64, f64), threshold: f64
     let dx = now.0 - start.0;
     let dy = now.1 - start.1;
     let dz = now.2 - start.2;
+    if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
+        return true;
+    }
     dx * dx + dy * dy + dz * dz > threshold * threshold
 }
 
@@ -682,23 +835,50 @@ mod tests {
         assert_eq!(format_duration(3661), "1h 1m 1s");
 
         let mut tpa = TpaQueue::default();
-        tpa.push(TpaRequest {
-            from_uuid_hex: "a".into(),
-            from_name: "Alice".into(),
-            to_uuid_hex: "b".into(),
-            kind: TpaKind::ToTarget,
-            expires_at: 100,
-        });
+        tpa.push(
+            TpaRequest {
+                from_uuid_hex: "a".into(),
+                from_name: "Alice".into(),
+                to_uuid_hex: "b".into(),
+                kind: TpaKind::ToTarget,
+                expires_at: 100,
+            },
+            50,
+        )
+        .unwrap();
+        assert_eq!(
+            tpa.push(
+                TpaRequest {
+                    from_uuid_hex: "a".into(),
+                    from_name: "Alice".into(),
+                    to_uuid_hex: "b".into(),
+                    kind: TpaKind::TargetHere,
+                    expires_at: 150,
+                },
+                60,
+            ),
+            Err("different_kind")
+        );
         assert!(tpa.take_for_target("b", Some("alice"), 101).is_none());
-        tpa.push(TpaRequest {
-            from_uuid_hex: "a".into(),
-            from_name: "Alice".into(),
-            to_uuid_hex: "b".into(),
-            kind: TpaKind::TargetHere,
-            expires_at: 200,
-        });
+        tpa.push(
+            TpaRequest {
+                from_uuid_hex: "a".into(),
+                from_name: "Alice".into(),
+                to_uuid_hex: "b".into(),
+                kind: TpaKind::TargetHere,
+                expires_at: 200,
+            },
+            110,
+        )
+        .unwrap();
         let got = tpa.take_for_target("b", None, 120).expect("active request");
         assert_eq!(got.kind, TpaKind::TargetHere);
+        assert_eq!(clean_nick("§aBad", 8), None);
+        assert_eq!(clean_nick("&kBad", 8), None);
+        assert_eq!(clean_nick("\u{202E}Spoof", 8), None);
+        assert!(is_hazard_block("MINECRAFT:NETHER_PORTAL"));
+        assert!(is_hazard_block("lava_cauldron"));
+        assert!(moved_beyond((0.0, 0.0, 0.0), (f64::NAN, 0.0, 0.0), 0.25));
     }
 
     #[test]

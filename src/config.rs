@@ -1,7 +1,178 @@
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 6;
+pub const PERM_NAMESPACE: &str = "nxessentials";
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_write(target: &Path, body: &str) -> Result<(), String> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        return Err(format!("failed to create data folder: {err}"));
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = target.with_file_name(format!(".{name}.{nanos}.{seq}.tmp"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {err}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to replace {}: {err}", target.display()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermRule {
+    Allow,
+    Deny,
+    Op(u8),
+}
+
+impl PermRule {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let lower = strip_quotes(raw).trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "allow" => Some(Self::Allow),
+            "deny" => Some(Self::Deny),
+            _ => {
+                let lvl = lower.strip_prefix("op:")?.trim().parse::<u8>().ok()?;
+                if lvl <= 4 {
+                    Some(Self::Op(lvl))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub const fn as_toml(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::Op(0) => "op:0",
+            Self::Op(1) => "op:1",
+            Self::Op(2) => "op:2",
+            Self::Op(3) => "op:3",
+            Self::Op(_) => "op:4",
+        }
+    }
+
+    // Denies and rules stricter than the parent are excluded so parent grants never override them.
+    pub const fn covered_by(self, parent: Self) -> bool {
+        match (parent, self) {
+            (_, Self::Deny) | (Self::Deny, _) => false,
+            (Self::Allow, Self::Allow) => true,
+            (Self::Allow, Self::Op(_)) => false,
+            (Self::Op(_), Self::Allow) => true,
+            (Self::Op(parent_lvl), Self::Op(child_lvl)) => parent_lvl >= child_lvl,
+        }
+    }
+}
+
+pub struct PermSpec {
+    pub key: &'static str,
+    pub default: PermRule,
+    pub description: &'static str,
+}
+
+pub const PERM_SPECS: &[PermSpec] = &[
+    PermSpec { key: "help", default: PermRule::Op(2), description: "Use /nxessentials help and version" },
+    PermSpec { key: "sethome", default: PermRule::Allow, description: "Use /sethome" },
+    PermSpec { key: "home", default: PermRule::Allow, description: "Use /home" },
+    PermSpec { key: "delhome", default: PermRule::Allow, description: "Use /delhome" },
+    PermSpec { key: "homes", default: PermRule::Allow, description: "Use /homes" },
+    PermSpec { key: "homes.vip", default: PermRule::Op(2), description: "Use expanded vip_max_homes limit" },
+    PermSpec { key: "spawn", default: PermRule::Allow, description: "Use /spawn" },
+    PermSpec { key: "setspawn", default: PermRule::Op(2), description: "Use /setspawn and /spawn set" },
+    PermSpec { key: "hub", default: PermRule::Allow, description: "Use /hub and /lobby" },
+    PermSpec { key: "sethub", default: PermRule::Op(2), description: "Use /sethub and /hub set" },
+    PermSpec { key: "warp", default: PermRule::Allow, description: "Use /warp" },
+    PermSpec { key: "warps", default: PermRule::Allow, description: "Use /warps" },
+    PermSpec { key: "setwarp", default: PermRule::Op(2), description: "Use /setwarp" },
+    PermSpec { key: "delwarp", default: PermRule::Op(2), description: "Use /delwarp" },
+    PermSpec { key: "rtp", default: PermRule::Allow, description: "Use /rtp" },
+    PermSpec { key: "back", default: PermRule::Allow, description: "Use /back" },
+    PermSpec { key: "tpa", default: PermRule::Allow, description: "Use /tpa" },
+    PermSpec { key: "tpahere", default: PermRule::Allow, description: "Use /tpahere" },
+    PermSpec { key: "tpaccept", default: PermRule::Allow, description: "Use /tpaccept" },
+    PermSpec { key: "tpdeny", default: PermRule::Allow, description: "Use /tpdeny" },
+    PermSpec { key: "tpcancel", default: PermRule::Allow, description: "Use /tpcancel" },
+    PermSpec { key: "pm", default: PermRule::Allow, description: "Use /pm" },
+    PermSpec { key: "reply", default: PermRule::Allow, description: "Use /r and /reply" },
+    PermSpec { key: "afk", default: PermRule::Allow, description: "Use /afk" },
+    PermSpec { key: "ping", default: PermRule::Allow, description: "Use /ping" },
+    PermSpec { key: "ping.others", default: PermRule::Allow, description: "Check another player's ping" },
+    PermSpec { key: "seen", default: PermRule::Allow, description: "Use /seen" },
+    PermSpec { key: "near", default: PermRule::Allow, description: "Use /near" },
+    PermSpec { key: "rules", default: PermRule::Allow, description: "Use /rules" },
+    PermSpec { key: "enderchest", default: PermRule::Allow, description: "Use /enderchest and /ec" },
+    PermSpec { key: "trash", default: PermRule::Allow, description: "Use /trash and /disposal" },
+    PermSpec { key: "hat", default: PermRule::Allow, description: "Use /hat" },
+    PermSpec { key: "heal", default: PermRule::Op(2), description: "Use /heal" },
+    PermSpec { key: "heal.others", default: PermRule::Op(2), description: "Use /heal <player>" },
+    PermSpec { key: "feed", default: PermRule::Op(2), description: "Use /feed" },
+    PermSpec { key: "feed.others", default: PermRule::Op(2), description: "Use /feed <player>" },
+    PermSpec { key: "fly", default: PermRule::Op(2), description: "Use /fly" },
+    PermSpec { key: "fly.others", default: PermRule::Op(2), description: "Use /fly <player>" },
+    PermSpec { key: "god", default: PermRule::Op(2), description: "Use /god" },
+    PermSpec { key: "god.others", default: PermRule::Op(2), description: "Use /god <player>" },
+    PermSpec { key: "speed", default: PermRule::Op(2), description: "Use /speed" },
+    PermSpec { key: "repair", default: PermRule::Op(2), description: "Use /repair" },
+    PermSpec { key: "nick", default: PermRule::Op(2), description: "Use /nick" },
+    PermSpec { key: "gamemode.survival", default: PermRule::Op(2), description: "Use /gms" },
+    PermSpec { key: "gamemode.creative", default: PermRule::Op(2), description: "Use /gmc" },
+    PermSpec { key: "gamemode.adventure", default: PermRule::Op(2), description: "Use /gma" },
+    PermSpec { key: "gamemode.spectator", default: PermRule::Op(2), description: "Use /gmsp" },
+    PermSpec { key: "gamemode.others", default: PermRule::Op(2), description: "Change another player's gamemode" },
+    PermSpec { key: "bypass", default: PermRule::Op(2), description: "Bypass teleport warmups and command cooldowns" },
+    PermSpec { key: "balance", default: PermRule::Allow, description: "Use /balance" },
+    PermSpec { key: "balance.others", default: PermRule::Allow, description: "Check another player's balance" },
+    PermSpec { key: "pay", default: PermRule::Allow, description: "Send money with /pay" },
+    PermSpec { key: "baltop", default: PermRule::Allow, description: "View richest players with /baltop" },
+    PermSpec { key: "eco", default: PermRule::Op(2), description: "Manage player balances with /eco" },
+    PermSpec { key: "claim", default: PermRule::Allow, description: "Claim land with golden shovel and manage /claim" },
+    PermSpec { key: "claim.blocks.others", default: PermRule::Op(2), description: "View another player's claim blocks" },
+    PermSpec { key: "claim.admin", default: PermRule::Op(2), description: "Manage claim blocks, delete claims, and bypass protection" },
+    PermSpec { key: "kit", default: PermRule::Allow, description: "Use /kit and /kits to claim configured kits" },
+    PermSpec { key: "kit.admin", default: PermRule::Op(2), description: "Give or reset kits for other players" },
+    PermSpec { key: "rank", default: PermRule::Op(2), description: "Manage ranks, prefixes, permissions, and per-rank limits" },
+    PermSpec { key: "reload", default: PermRule::Op(2), description: "Use /nxessentials reload" },
+    PermSpec { key: "admin", default: PermRule::Op(2), description: "Parent node for non-denied nodes at or below this level" },
+];
+
+pub fn perm_node(key: &str) -> String {
+    format!("{PERM_NAMESPACE}:{key}")
+}
+
+pub fn default_permissions() -> HashMap<String, PermRule> {
+    PERM_SPECS
+        .iter()
+        .map(|spec| (spec.key.to_string(), spec.default))
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -179,6 +350,38 @@ pub struct EssentialsConfig {
     pub near_max_radius: u32,
     pub spawn_on_first_join: bool,
     pub spawn_on_respawn_without_bed: bool,
+    pub economy_enabled: bool,
+    pub currency_symbol: String,
+    pub currency_name: String,
+    pub starting_balance: i64,
+    pub min_pay: i64,
+    pub max_balance: i64,
+    pub claims_enabled: bool,
+    pub default_claim_blocks: u64,
+    pub max_claims_per_player: usize,
+    pub min_claim_size: u64,
+    pub claim_item: String,
+    pub inspect_item: String,
+    pub protect_explosions: bool,
+    pub pvp_in_claims: bool,
+    pub max_bonus_blocks: u64,
+    pub marker_corner_block: String,
+    pub marker_edge_block: String,
+    pub marker_duration_secs: u64,
+    pub gui_enabled: bool,
+    pub kits_gui: bool,
+    pub warps_gui: bool,
+    pub homes_gui: bool,
+    pub claims_gui: bool,
+    pub baltop_gui: bool,
+    pub gui_border_item: String,
+    pub gui_accent_item: String,
+    pub kits_gui_title: String,
+    pub warps_gui_title: String,
+    pub homes_gui_title: String,
+    pub claims_gui_title: String,
+    pub baltop_gui_title: String,
+    pub permissions: HashMap<String, PermRule>,
 }
 
 impl Default for EssentialsConfig {
@@ -226,11 +429,81 @@ impl Default for EssentialsConfig {
             near_max_radius: 500,
             spawn_on_first_join: false,
             spawn_on_respawn_without_bed: false,
+            economy_enabled: true,
+            currency_symbol: "$".into(),
+            currency_name: "Coins".into(),
+            starting_balance: 0,
+            min_pay: 1,
+            max_balance: 1_000_000_000_000,
+            claims_enabled: true,
+            default_claim_blocks: 1000,
+            max_claims_per_player: 10,
+            min_claim_size: 3,
+            claim_item: "minecraft:golden_shovel".into(),
+            inspect_item: "minecraft:stick".into(),
+            protect_explosions: true,
+            pvp_in_claims: true,
+            max_bonus_blocks: 1_000_000,
+            marker_corner_block: "minecraft:glowstone".into(),
+            marker_edge_block: "minecraft:gold_block".into(),
+            marker_duration_secs: 15,
+            gui_enabled: true,
+            kits_gui: true,
+            warps_gui: true,
+            homes_gui: true,
+            claims_gui: true,
+            baltop_gui: true,
+            gui_border_item: "minecraft:purple_stained_glass_pane".into(),
+            gui_accent_item: "minecraft:magenta_stained_glass_pane".into(),
+            kits_gui_title: "<gradient:#FFFFFF:#B784F7>Kits</gradient>".into(),
+            warps_gui_title: "<gradient:#FFFFFF:#B784F7>Warps</gradient>".into(),
+            homes_gui_title: "<gradient:#FFFFFF:#B784F7>Homes</gradient>".into(),
+            claims_gui_title: "<gradient:#FFFFFF:#B784F7>Claims</gradient>".into(),
+            baltop_gui_title: "<gradient:#FFFFFF:#B784F7>Top Balances</gradient>".into(),
+            permissions: default_permissions(),
         }
     }
 }
 
+const CONFIG_HEADER: &str = r#"#  _   ___  _______                     _   _       _
+# | \ | \ \/ / ____|___ ___  ___ _ __  | |_(_) __ _| |___
+# |  \| |\  /|  _| / __/ __|/ _ \ '_ \ | __| |/ _` | / __|
+# | |\  |/  \| |___\__ \__ \  __/ | | || |_| | (_| | \__ \
+# |_| \_/_/\_\_____|___/___/\___|_| |_| \__|_|\__,_|_|___/
+#
+# Essential SMP commands, per-command permissions, and ranks (requires NXCore)
+# Author: JustSEMI
+# Reload: /nxe reload (changes in [permissions] apply after restart)
+"#;
+
 impl EssentialsConfig {
+    pub fn perm_rule(&self, key: &str) -> PermRule {
+        if let Some(rule) = self.permissions.get(key) {
+            return *rule;
+        }
+        PERM_SPECS
+            .iter()
+            .find(|spec| spec.key == key)
+            .map(|spec| spec.default)
+            .unwrap_or(PermRule::Deny)
+    }
+
+    pub fn admin_children(&self) -> Vec<&'static str> {
+        let admin_rule = self.perm_rule("admin");
+        PERM_SPECS
+            .iter()
+            .filter(|spec| spec.key != "admin" && self.perm_rule(spec.key).covered_by(admin_rule))
+            .map(|spec| spec.key)
+            .collect()
+    }
+
+    pub fn permissions_changed(&self, previous: &HashMap<String, PermRule>) -> bool {
+        PERM_SPECS.iter().any(|spec| {
+            let old = previous.get(spec.key).copied().unwrap_or(spec.default);
+            self.perm_rule(spec.key) != old
+        })
+    }
+
     pub fn to_toml(&self) -> String {
         let rules = self
             .rules
@@ -238,28 +511,39 @@ impl EssentialsConfig {
             .map(|r| format!("\"{}\"", escape_toml_string(r)))
             .collect::<Vec<_>>()
             .join(", ");
+        let mut perm_lines = String::new();
+        for spec in PERM_SPECS {
+            perm_lines.push_str(&format!(
+                "\"{}\" = \"{}\"\n",
+                spec.key,
+                self.perm_rule(spec.key).as_toml()
+            ));
+        }
         format!(
-            "# NXEssentials configuration by JustSEMI (requires NXCore)\n\
-             # Run /nxessentials admin reload after editing this file.\n\
-             \n\
+            "{CONFIG_HEADER}\n\
              [general]\n\
              config_version = {}\n\
-             # Language: \"en\" (English, default) or \"id\" (Indonesian)\n\
+             # Output language: \"en\" or \"id\" (default: \"en\")\n\
              lang = \"{}\"\n\
+             # Prefix shown before chat messages (supports &, &#RRGGBB, <gradient:#A:#B>, <rainbow>)\n\
              prefix = \"{}\"\n\
+             # Play UI confirmation and warning sounds\n\
              sounds_enabled = {}\n\
              \n\
              [teleport]\n\
-             # Seconds players must stand still before teleporting (0 = instant)\n\
+             # Seconds players must stand still before teleporting (0 = instant, max 30)\n\
              warmup_secs = {}\n\
              cancel_on_move = {}\n\
              cancel_on_damage = {}\n\
+             # Cooldowns in seconds (0 disables)\n\
              home_cooldown_secs = {}\n\
              spawn_cooldown_secs = {}\n\
              warp_cooldown_secs = {}\n\
              back_cooldown_secs = {}\n\
              tpa_cooldown_secs = {}\n\
+             # Seconds before pending TPA requests expire (10-600)\n\
              tpa_expire_secs = {}\n\
+             # Default home limits (can be overridden per rank in ranks.toml)\n\
              default_max_homes = {}\n\
              vip_max_homes = {}\n\
              \n\
@@ -269,12 +553,12 @@ impl EssentialsConfig {
              max_radius = {}\n\
              max_attempts = {}\n\
              cooldown_secs = {}\n\
-             # World name used when running /rtp\n\
+             # Target world name for /rtp\n\
              world = \"{}\"\n\
              avoid_oceans = {}\n\
              avoid_rivers = {}\n\
              respect_world_border = {}\n\
-             # true = sample around world spawn, false = around (0, 0)\n\
+             # true samples around world spawn; false samples around (0, 0)\n\
              center_spawn = {}\n\
              \n\
              [afk]\n\
@@ -294,7 +578,54 @@ impl EssentialsConfig {
              near_default_radius = {}\n\
              near_max_radius = {}\n\
              spawn_on_first_join = {}\n\
-             spawn_on_respawn_without_bed = {}\n",
+             spawn_on_respawn_without_bed = {}\n\
+             \n\
+             [economy]\n\
+             enabled = {}\n\
+             # Prefix symbol shown before amounts (e.g. \"$\", \"Rp \", or \"\")\n\
+             currency_symbol = \"{}\"\n\
+             currency_name = \"{}\"\n\
+             starting_balance = {}\n\
+             min_pay = {}\n\
+             max_balance = {}\n\
+             \n\
+             [claims]\n\
+             enabled = {}\n\
+             # Default claim block allowance per player (can be overridden per rank in ranks.toml)\n\
+             default_claim_blocks = {}\n\
+             max_claims_per_player = {}\n\
+             min_claim_size = {}\n\
+             claim_item = \"{}\"\n\
+             inspect_item = \"{}\"\n\
+             protect_explosions = {}\n\
+             pvp_in_claims = {}\n\
+             max_bonus_blocks = {}\n\
+             # Temporary client-side marker blocks when selecting or inspecting claims\n\
+             marker_corner_block = \"{}\"\n\
+             marker_edge_block = \"{}\"\n\
+             marker_duration_secs = {}\n\
+             \n\
+             [gui]\n\
+             enabled = {}\n\
+             kits = {}\n\
+             warps = {}\n\
+             homes = {}\n\
+             claims = {}\n\
+             baltop = {}\n\
+             # Glass pane items used for menu borders\n\
+             border_item = \"{}\"\n\
+             accent_item = \"{}\"\n\
+             # Titles support &, &#RRGGBB, <gradient:#A:#B>, and <rainbow>\n\
+             kits_title = \"{}\"\n\
+             warps_title = \"{}\"\n\
+             homes_title = \"{}\"\n\
+             claims_title = \"{}\"\n\
+             baltop_title = \"{}\"\n\
+             \n\
+             [permissions]\n\
+             # Default access per nxessentials:<node>: \"allow\", \"deny\", or \"op:0\"..\"op:4\"\n\
+             # Changes in this section apply after restarting the server\n\
+             {}",
             self.config_version,
             self.lang.as_str(),
             escape_toml_string(&self.prefix),
@@ -332,6 +663,38 @@ impl EssentialsConfig {
             self.near_max_radius,
             self.spawn_on_first_join,
             self.spawn_on_respawn_without_bed,
+            self.economy_enabled,
+            escape_toml_string(&self.currency_symbol),
+            escape_toml_string(&self.currency_name),
+            self.starting_balance,
+            self.min_pay,
+            self.max_balance,
+            self.claims_enabled,
+            self.default_claim_blocks,
+            self.max_claims_per_player,
+            self.min_claim_size,
+            escape_toml_string(&self.claim_item),
+            escape_toml_string(&self.inspect_item),
+            self.protect_explosions,
+            self.pvp_in_claims,
+            self.max_bonus_blocks,
+            escape_toml_string(&self.marker_corner_block),
+            escape_toml_string(&self.marker_edge_block),
+            self.marker_duration_secs,
+            self.gui_enabled,
+            self.kits_gui,
+            self.warps_gui,
+            self.homes_gui,
+            self.claims_gui,
+            self.baltop_gui,
+            escape_toml_string(&self.gui_border_item),
+            escape_toml_string(&self.gui_accent_item),
+            escape_toml_string(&self.kits_gui_title),
+            escape_toml_string(&self.warps_gui_title),
+            escape_toml_string(&self.homes_gui_title),
+            escape_toml_string(&self.claims_gui_title),
+            escape_toml_string(&self.baltop_gui_title),
+            perm_lines,
         )
     }
 
@@ -537,6 +900,179 @@ impl EssentialsConfig {
                         self.spawn_on_respawn_without_bed = v;
                     }
                 }
+                ("economy", "enabled") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.economy_enabled = v;
+                    }
+                }
+                ("economy", "currency_symbol") => {
+                    self.currency_symbol = strip_quotes(val);
+                }
+                ("economy", "currency_name") => {
+                    let n = strip_quotes(val);
+                    if !n.trim().is_empty() {
+                        self.currency_name = n;
+                    }
+                }
+                ("economy", "starting_balance") => {
+                    if let Ok(v) = val.parse::<i64>() {
+                        self.starting_balance = v.max(0);
+                    }
+                }
+                ("economy", "min_pay") => {
+                    if let Ok(v) = val.parse::<i64>() {
+                        self.min_pay = v.max(1);
+                    }
+                }
+                ("economy", "max_balance") => {
+                    if let Ok(v) = val.parse::<i64>() {
+                        self.max_balance = v.max(1);
+                    }
+                }
+                ("claims", "enabled") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.claims_enabled = v;
+                    }
+                }
+                ("claims", "default_claim_blocks") => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        self.default_claim_blocks = v.min(10_000_000);
+                    }
+                }
+                ("claims", "max_claims_per_player") => {
+                    if let Ok(v) = val.parse::<usize>() {
+                        self.max_claims_per_player = v.clamp(1, 500);
+                    }
+                }
+                ("claims", "min_claim_size") => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        self.min_claim_size = v.clamp(1, 64);
+                    }
+                }
+                ("claims", "claim_item") => {
+                    let item = strip_quotes(val);
+                    if !item.trim().is_empty() {
+                        self.claim_item = item;
+                    }
+                }
+                ("claims", "inspect_item") => {
+                    let item = strip_quotes(val);
+                    if !item.trim().is_empty() {
+                        self.inspect_item = item;
+                    }
+                }
+                ("claims", "protect_explosions") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.protect_explosions = v;
+                    }
+                }
+                ("claims", "pvp_in_claims") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.pvp_in_claims = v;
+                    }
+                }
+                ("claims", "max_bonus_blocks") => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        self.max_bonus_blocks = v.clamp(100, 100_000_000);
+                    }
+                }
+                ("claims", "marker_corner_block") => {
+                    let b = strip_quotes(val);
+                    if !b.trim().is_empty() {
+                        self.marker_corner_block = b;
+                    }
+                }
+                ("claims", "marker_edge_block") => {
+                    let b = strip_quotes(val);
+                    if !b.trim().is_empty() {
+                        self.marker_edge_block = b;
+                    }
+                }
+                ("claims", "marker_duration_secs") => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        self.marker_duration_secs = v.clamp(0, 120);
+                    }
+                }
+                ("gui", "enabled") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.gui_enabled = v;
+                    }
+                }
+                ("gui", "kits") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.kits_gui = v;
+                    }
+                }
+                ("gui", "warps") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.warps_gui = v;
+                    }
+                }
+                ("gui", "homes") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.homes_gui = v;
+                    }
+                }
+                ("gui", "claims") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.claims_gui = v;
+                    }
+                }
+                ("gui", "baltop") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.baltop_gui = v;
+                    }
+                }
+                ("gui", "border_item") => {
+                    let item = strip_quotes(val);
+                    if !item.trim().is_empty() {
+                        self.gui_border_item = item;
+                    }
+                }
+                ("gui", "accent_item") => {
+                    let item = strip_quotes(val);
+                    if !item.trim().is_empty() {
+                        self.gui_accent_item = item;
+                    }
+                }
+                ("gui", "kits_title") => {
+                    let t = strip_quotes(val);
+                    if !t.trim().is_empty() {
+                        self.kits_gui_title = t;
+                    }
+                }
+                ("gui", "warps_title") => {
+                    let t = strip_quotes(val);
+                    if !t.trim().is_empty() {
+                        self.warps_gui_title = t;
+                    }
+                }
+                ("gui", "homes_title") => {
+                    let t = strip_quotes(val);
+                    if !t.trim().is_empty() {
+                        self.homes_gui_title = t;
+                    }
+                }
+                ("gui", "claims_title") => {
+                    let t = strip_quotes(val);
+                    if !t.trim().is_empty() {
+                        self.claims_gui_title = t;
+                    }
+                }
+                ("gui", "baltop_title") => {
+                    let t = strip_quotes(val);
+                    if !t.trim().is_empty() {
+                        self.baltop_gui_title = t;
+                    }
+                }
+                ("permissions", _) => {
+                    let perm_key = strip_quotes(key);
+                    if PERM_SPECS.iter().any(|spec| spec.key == perm_key)
+                        && let Some(rule) = PermRule::parse(val)
+                    {
+                        self.permissions.insert(perm_key, rule);
+                    }
+                }
                 _ => {}
             }
         }
@@ -549,6 +1085,10 @@ impl EssentialsConfig {
         if self.near_max_radius < self.near_default_radius {
             self.near_max_radius = self.near_default_radius;
         }
+        self.max_balance = self.max_balance.max(1);
+        self.starting_balance = self.starting_balance.clamp(0, self.max_balance);
+        self.min_pay = self.min_pay.clamp(1, self.max_balance);
+        self.max_bonus_blocks = self.max_bonus_blocks.clamp(100, 100_000_000);
     }
 }
 
@@ -564,10 +1104,17 @@ pub fn load_or_create_config(data_dir: &Path) -> Result<EssentialsConfig, String
     if path.exists() {
         let content = fs::read_to_string(&path)
             .map_err(|err| format!("failed to read config.toml: {err}"))?;
+        // Default missing config_version to 0 so older files migrate cleanly.
+        cfg.config_version = 0;
         cfg.parse_into(&content);
+        if cfg.config_version < CONFIG_VERSION {
+            let backup = data_dir.join("config.toml.bak");
+            atomic_write(&backup, &content)?;
+            cfg.config_version = CONFIG_VERSION;
+            atomic_write(&path, &cfg.to_toml())?;
+        }
     } else {
-        fs::write(&path, cfg.to_toml())
-            .map_err(|err| format!("failed to write config.toml: {err}"))?;
+        atomic_write(&path, &cfg.to_toml())?;
     }
     Ok(cfg)
 }
@@ -611,5 +1158,58 @@ mod tests {
         assert_eq!(reparsed.warmup_secs, 30);
         assert_eq!(reparsed.rtp_world, "world_smp");
         assert_eq!(reparsed.rules, cfg.rules);
+    }
+
+    #[test]
+    fn permissions_parse_roundtrip_and_admin_children() {
+        let mut cfg = EssentialsConfig::default();
+        cfg.parse_into(
+            "[permissions]\n\
+             \"fly\" = \"allow\"\n\
+             \"heal\" = \"op:3\"\n\
+             \"repair\" = \"deny\"\n\
+             \"gamemode.creative\" = \"op:4\"\n\
+             \"homes.vip\" = \"allow\"\n\
+             \"admin\" = \"op:2\"\n",
+        );
+        assert_eq!(cfg.perm_rule("fly"), PermRule::Allow);
+        assert_eq!(cfg.perm_rule("heal"), PermRule::Op(3));
+        assert_eq!(cfg.perm_rule("repair"), PermRule::Deny);
+        assert_eq!(cfg.perm_rule("gamemode.creative"), PermRule::Op(4));
+        assert_eq!(cfg.perm_rule("homes.vip"), PermRule::Allow);
+        let children = cfg.admin_children();
+        assert!(children.contains(&"fly"));
+        assert!(children.contains(&"setspawn"));
+        assert!(!children.contains(&"heal"));
+        assert!(!children.contains(&"repair"));
+        assert!(!children.contains(&"gamemode.creative"));
+        assert!(!children.contains(&"admin"));
+
+        let mut reparsed = EssentialsConfig::default();
+        reparsed.parse_into(&cfg.to_toml());
+        assert_eq!(reparsed.perm_rule("fly"), PermRule::Allow);
+        assert_eq!(reparsed.perm_rule("heal"), PermRule::Op(3));
+        assert_eq!(reparsed.perm_rule("repair"), PermRule::Deny);
+        assert!(!reparsed.permissions_changed(&cfg.permissions));
+    }
+
+    #[test]
+    fn clamps_economy_bonus_and_migrates_missing_version() {
+        let mut cfg = EssentialsConfig::default();
+        cfg.config_version = 0;
+        cfg.parse_into(
+            "[economy]\n\
+             max_balance = 500\n\
+             starting_balance = 9999\n\
+             min_pay = 1000\n\
+             [claims]\n\
+             max_bonus_blocks = 999999999999\n",
+        );
+        assert_eq!(cfg.config_version, 0);
+        assert_eq!(cfg.starting_balance, 500);
+        assert_eq!(cfg.min_pay, 500);
+        assert_eq!(cfg.max_bonus_blocks, 100_000_000);
+        assert_eq!(cfg.perm_rule("hub"), PermRule::Allow);
+        assert_eq!(cfg.perm_rule("sethub"), PermRule::Op(2));
     }
 }
