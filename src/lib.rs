@@ -6930,7 +6930,11 @@ impl EventHandler<PlayerPermissionCheckEvent> for PermissionCheckHandler {
     async fn handle(&self, _server: Server, event: EventRef<'_, PlayerPermissionCheckEvent>) {
         let Ok(mut ev) = event.get() else { return };
         // Explicit config.toml [permissions] deny rules take precedence over rank allow rules.
-        if let Some(sub) = ev.permission.strip_prefix("nxessentials:")
+        let config_key = ev
+            .permission
+            .strip_prefix("nxessentials:command.")
+            .or_else(|| ev.permission.strip_prefix("nxessentials:"));
+        if let Some(sub) = config_key
             && STARTUP_PERMS
                 .lock()
                 .ok()
@@ -7249,33 +7253,49 @@ impl CommandSuggestionHandler for RankPermNodeSuggest {
     async fn suggest(
         &self,
         sender: CommandSender,
-        _server: Server,
+        server_ref: Server,
         request: SuggestionRequest,
     ) -> CommandSuggestions {
         if !has_perm(&sender, "rank").await {
             return build_suggestions(&request, std::iter::empty(), false);
         }
-        let mut nodes: Vec<String> = PERM_SPECS.iter().map(|spec| perm_node(spec.key)).collect();
-        nodes.extend(
-            [
-                "nxessentials:*",
-                "nxessentials:gamemode.*",
-                "nxcore:admin",
-                "nxskills:use",
-                "nxskills:admin",
-                "nxquests:use",
-                "nxquests:admin",
-                "nxtrade:use",
-                "nxtrade:admin",
-                "nxauth:use",
-                "nxauth:admin",
-                "nxtab:use",
-                "nxtab:admin",
-                "*",
-            ]
+        let mut nodes: Vec<String> = server_ref
+            .get_all_permissions()
             .into_iter()
-            .map(str::to_string),
-        );
+            .map(|p| p.node)
+            .collect();
+        for spec in PERM_SPECS {
+            let n = perm_node(spec.key);
+            if !nodes.contains(&n) {
+                nodes.push(n);
+            }
+        }
+        for w in [
+            "nxessentials:*",
+            "nxessentials:command.*",
+            "nxessentials:command.gamemode.*",
+            "nxessentials:command.claim.*",
+            "nxessentials:command.kit.*",
+            "nxcore:*",
+            "nxcore:command.*",
+            "nxskills:*",
+            "nxskills:command.*",
+            "nxquests:*",
+            "nxquests:command.*",
+            "nxtrade:*",
+            "nxtrade:command.*",
+            "nxauth:*",
+            "nxauth:command.*",
+            "nxtab:*",
+            "nxtab:command.*",
+            "*",
+        ] {
+            let s = w.to_string();
+            if !nodes.contains(&s) {
+                nodes.push(s);
+            }
+        }
+        nodes.sort();
         build_suggestions(&request, nodes, true)
     }
 }
@@ -7367,7 +7387,7 @@ impl Plugin for NxEssentialsPlugin {
             .get_server()
             .get_all_permissions()
             .iter()
-            .any(|p| p.node == "nxcore:use")
+            .any(|p| p.node.starts_with("nxcore:"))
         {
             return Err(
                 "NXEssentials requires NXCore (nxcore.wasm). Place nxcore.wasm in plugins/ and restart the server."

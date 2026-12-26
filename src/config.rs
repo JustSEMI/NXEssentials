@@ -164,7 +164,16 @@ pub const PERM_SPECS: &[PermSpec] = &[
 ];
 
 pub fn perm_node(key: &str) -> String {
-    format!("{PERM_NAMESPACE}:{key}")
+    if key == "admin"
+        || key == "bypass"
+        || key == "homes.vip"
+        || key.starts_with("warp.")
+        || key.starts_with("command.")
+    {
+        format!("{PERM_NAMESPACE}:{key}")
+    } else {
+        format!("{PERM_NAMESPACE}:command.{key}")
+    }
 }
 
 pub fn default_permissions() -> HashMap<String, PermRule> {

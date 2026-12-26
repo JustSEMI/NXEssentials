@@ -11,7 +11,7 @@ Essential SMP commands for **Pumpkin `0.3.0+`** (requires `NXCore`).
 - **Messaging & Info**: `/pm`, `/r` (`/reply`), `/afk`, `/ping`, `/seen`, `/near`, `/rules`
 - **Tools**: `/ec` (`/enderchest`), `/trash` (`/disposal`), `/hat`
 - **Economy** (`[economy]` in `config.toml`, stored in `balances.tsv`): `/balance [player]` (`/bal`, `/money`), `/pay <player> <amount>`, `/baltop [page]` (`/moneytop`), `/eco give|take|set|reset <player> [amount]`
-- **Ranks** (`nxessentials:rank`, stored in `ranks.toml` and `player_ranks.tsv`): `/rank` manages prefixes shown before player names in chat and tablist (supports `&`, `&#RRGGBB`, `<gradient:#A:#B>`, and `<rainbow>`), wildcard allow/deny permissions (evaluated via `PlayerPermissionCheckEvent`), and per-rank overrides (`max_homes`, `warmup`, `rtp_cooldown`, `home_cooldown`, `spawn_cooldown`, `warp_cooldown`, `back_cooldown`, `tpa_cooldown`, `heal_cooldown`, `feed_cooldown`)
+- **Ranks** (`nxessentials:command.rank`, stored in `ranks.toml` and `player_ranks.tsv`): `/rank` manages prefixes shown before player names in chat and tablist (supports `&`, `&#RRGGBB`, `<gradient:#A:#B>`, and `<rainbow>`), wildcard allow/deny permissions (evaluated via `PlayerPermissionCheckEvent`), and per-rank overrides (`max_homes`, `warmup`, `rtp_cooldown`, `home_cooldown`, `spawn_cooldown`, `warp_cooldown`, `back_cooldown`, `tpa_cooldown`, `heal_cooldown`, `feed_cooldown`)
 - **Additional utilities** (individual permissions): `/heal`, `/feed`, `/fly`, `/god`, `/speed <1-10>`, `/repair`, `/nick <name|reset>`, `/gms`, `/gmc`, `/gma`, `/gmsp`
 
 ## Ranks
@@ -22,7 +22,7 @@ Essential SMP commands for **Pumpkin `0.3.0+`** (requires `NXCore`).
 - `/rank user <player> set <rank>` | `/rank user <player> clear` | `/rank user <player> info`
 
 ## Permissions
-Every command registers its own `nxessentials:<node>` permission, with defaults configured under `[permissions]` in `config.toml` (`"allow"`, `"deny"`, or `"op:0"`..`"op:4"`). Changes to `[permissions]` apply after a server restart.
+Every command registers its own `nxessentials:command.<node>` permission (for example `nxessentials:command.balance`, `nxessentials:command.balance.others`, `nxessentials:command.fly`), while non-command perks stay at `nxessentials:bypass`, `nxessentials:homes.vip`, `nxessentials:warp.<name>`, and parent `nxessentials:admin`. Defaults are still configured under `[permissions]` in `config.toml` using the short key names (`"allow"`, `"deny"`, or `"op:0"`..`"op:4"`). Changes to `[permissions]` apply after a server restart.
 
 - Player commands (default `"allow"`): `sethome`, `home`, `delhome`, `homes`, `spawn`, `warp`, `warps`, `rtp`, `back`, `tpa`, `tpahere`, `tpaccept`, `tpdeny`, `tpcancel`, `balance`, `balance.others`, `pay`, `baltop`, `pm`, `reply`, `afk`, `ping`, `ping.others`, `seen`, `near`, `rules`, `enderchest`, `trash`, `hat`
 - Utility commands (default `"op:2"`): `heal`, `heal.others`, `feed`, `feed.others`, `fly`, `fly.others`, `god`, `god.others`, `speed`, `repair`, `nick`, `gamemode.survival`, `gamemode.creative`, `gamemode.adventure`, `gamemode.spectator`, `gamemode.others`

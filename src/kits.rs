@@ -402,7 +402,7 @@ impl KitStore {
                  cooldown_secs = {}\n\
                  # If true, each player can only claim this kit once\n\
                  once = {}\n\
-                 # Optional extra permission node (empty = open to anyone with nxessentials:kit)\n\
+                 # Optional extra permission node (empty = open to anyone with nxessentials:command.kit)\n\
                  permission = \"{}\"\n\
                  # Optional GUI icon and short lore line (omit icon to use the first item)\n\
                  icon = \"{}\"\n\
