@@ -9,6 +9,19 @@ pub const MAX_TRUSTED_PER_CLAIM: usize = 64;
 const MAX_INDEXED_CHUNKS: usize = 4096;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub fn is_uuid_hex(raw: &str) -> bool {
+    raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn normalize_uuid_hex(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if is_uuid_hex(&trimmed) {
+        trimmed
+    } else {
+        String::new()
+    }
+}
+
 fn sanitize_field(raw: &str) -> String {
     raw.chars()
         .filter(|&c| c != '\t' && c != '\n' && c != '\r')
@@ -230,7 +243,7 @@ impl ClaimStore {
                 used = used.saturating_add(c.area());
             }
         }
-        let total = self.total_budget(username, base_allowance);
+        let total = self.total_budget(uuid_hex, username, base_allowance);
         (count, used, total.saturating_sub(used))
     }
 
@@ -238,16 +251,47 @@ impl ClaimStore {
         self.claim_stats(uuid_hex, username, 0).1
     }
 
-    pub fn bonus_of(&self, username: &str) -> u64 {
-        self.bonus_blocks
-            .get(&username.trim().to_ascii_lowercase())
-            .copied()
-            .unwrap_or(0)
+    pub fn migrate_bonus(&mut self, uuid_hex: &str, username: &str) -> bool {
+        let uid = normalize_uuid_hex(uuid_hex);
+        let lower = username.trim().to_ascii_lowercase();
+        if uid.is_empty() || lower.is_empty() || lower == uid {
+            return false;
+        }
+        if self.bonus_blocks.contains_key(&uid) {
+            return false;
+        }
+        if let Some(amount) = self.bonus_blocks.remove(&lower) {
+            if amount > 0 {
+                self.bonus_blocks.insert(uid, amount);
+            }
+            return true;
+        }
+        false
     }
 
-    pub fn set_bonus(&mut self, username: &str, amount: u64, cap: u64) -> u64 {
-        let key = sanitize_field(username).trim().to_ascii_lowercase();
+    pub fn bonus_of(&self, uuid_hex: &str, username: &str) -> u64 {
+        let uid = normalize_uuid_hex(uuid_hex);
+        if !uid.is_empty()
+            && let Some(val) = self.bonus_blocks.get(&uid)
+        {
+            return *val;
+        }
+        let lower = username.trim().to_ascii_lowercase();
+        self.bonus_blocks.get(&lower).copied().unwrap_or(0)
+    }
+
+    pub fn set_bonus(&mut self, uuid_hex: &str, username: &str, amount: u64, cap: u64) -> u64 {
+        let uid = normalize_uuid_hex(uuid_hex);
+        let lower = sanitize_field(username).trim().to_ascii_lowercase();
         let clamped = amount.min(cap);
+        let key = if !uid.is_empty() {
+            if !lower.is_empty() && lower != uid {
+                self.bonus_blocks.remove(&lower);
+            }
+            uid
+        } else {
+            lower
+        };
         if key.is_empty() {
             return 0;
         }
@@ -259,22 +303,22 @@ impl ClaimStore {
         clamped
     }
 
-    pub fn add_bonus(&mut self, username: &str, delta: u64, cap: u64) -> u64 {
-        let next = self.bonus_of(username).saturating_add(delta);
-        self.set_bonus(username, next, cap)
+    pub fn add_bonus(&mut self, uuid_hex: &str, username: &str, delta: u64, cap: u64) -> u64 {
+        let next = self.bonus_of(uuid_hex, username).saturating_add(delta);
+        self.set_bonus(uuid_hex, username, next, cap)
     }
 
-    pub fn take_bonus(&mut self, username: &str, delta: u64) -> u64 {
-        let next = self.bonus_of(username).saturating_sub(delta);
-        self.set_bonus(username, next, u64::MAX)
+    pub fn take_bonus(&mut self, uuid_hex: &str, username: &str, delta: u64) -> u64 {
+        let next = self.bonus_of(uuid_hex, username).saturating_sub(delta);
+        self.set_bonus(uuid_hex, username, next, u64::MAX)
     }
 
-    pub fn total_budget(&self, username: &str, base_allowance: u64) -> u64 {
-        base_allowance.saturating_add(self.bonus_of(username))
+    pub fn total_budget(&self, uuid_hex: &str, username: &str, base_allowance: u64) -> u64 {
+        base_allowance.saturating_add(self.bonus_of(uuid_hex, username))
     }
 
     pub fn remaining_blocks(&self, uuid_hex: &str, username: &str, base_allowance: u64) -> u64 {
-        let total = self.total_budget(username, base_allowance);
+        let total = self.total_budget(uuid_hex, username, base_allowance);
         total.saturating_sub(self.used_blocks(uuid_hex, username))
     }
 
@@ -639,7 +683,7 @@ mod tests {
             Err(ClaimError::NotEnoughBlocks { needed: 1681, remaining: 900 })
         );
 
-        store.add_bonus("Alex", 1000, 100_000);
+        store.add_bonus("uuid1", "Alex", 1000, 100_000);
         assert_eq!(store.remaining_blocks("uuid1", "Alex", 1000), 1900);
         assert!(store.claim_at_mut("minecraft:overworld", 15, 15).unwrap().add_trust("Bob"));
         assert!(store.claim_at("minecraft:overworld", 15, 15).unwrap().is_trusted("x", "bob"));
@@ -649,12 +693,20 @@ mod tests {
         reloaded.parse_bonus(&store.serialize_bonus());
         assert_eq!(reloaded.claims.len(), 2);
         assert_eq!(reloaded.next_id, 3);
-        assert_eq!(reloaded.bonus_of("alex"), 1000);
+        assert_eq!(reloaded.bonus_of("uuid1", "alex"), 1000);
         assert!(reloaded.claim_at("minecraft:overworld", 15, 15).unwrap().is_trusted("x", "Bob"));
 
         let (removed, freed) = reloaded.abandon_all("uuid1", "Alex");
         assert_eq!((removed, freed), (1, 100));
         assert_eq!(reloaded.remaining_blocks("uuid1", "Alex", 1000), 2000);
+
+        let uid = "26d7e723e3fa32bc8443fa158ebad012";
+        let other = "eeaf5b3db09e3d7ba29dd7b432b6dbf0";
+        reloaded.parse_bonus("bluezek\t500\n");
+        assert!(reloaded.migrate_bonus(uid, "BlueZek"));
+        assert!(!reloaded.bonus_blocks.contains_key("bluezek"));
+        assert_eq!(reloaded.bonus_of(uid, "RenamedZek"), 500);
+        assert_eq!(reloaded.bonus_of(other, "BlueZek"), 0);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use pumpkin_plugin_api::{
-    ItemStack, ItemStackExt, Screen,
+    Inventory, ItemStack, ItemStackExt, Screen,
     common::RgbColor,
     gui::Gui,
     text::TextComponent,
@@ -10,6 +11,7 @@ use pumpkin_plugin_api::{
 use crate::claims::Claim;
 use crate::config::{EssentialsConfig, Lang, tr};
 use crate::kits::KitDef;
+use crate::menu::MenuAction;
 use crate::store::{Location, format_duration};
 use crate::{COLOR_ACCENT, COLOR_CREAM, COLOR_DONE, COLOR_INFO, COLOR_MUTED, COLOR_WARN, COLOR_WHITE, parse_styled_segments};
 
@@ -31,15 +33,28 @@ pub enum GuiAction {
     TeleportHome(String),
     InspectClaim(u64),
     OpenPage(GuiPageKind, usize),
+    RunCommand {
+        cmd: String,
+        close_on_click: bool,
+    },
     Close,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenMenu {
     pub screen: Screen,
     pub total_slots: usize,
     pub gui_gen: u64,
+    pub core_gen: u64,
+    pub inv: Option<Arc<Inventory>>,
     pub actions: HashMap<i16, GuiAction>,
+}
+
+pub struct BuiltGui {
+    pub gui: Gui,
+    pub inv: Arc<Inventory>,
+    pub slots: Vec<Option<ItemStack>>,
+    pub menu: OpenMenu,
 }
 
 fn plain(text: &str, color: RgbColor) -> TextComponent {
@@ -58,16 +73,9 @@ fn fmt_coord(val: f64) -> String {
     }
 }
 
-fn screen_for_count(count: usize) -> (Screen, usize) {
-    if count <= 7 {
-        (Screen::Generic9x3, 27)
-    } else if count <= 14 {
-        (Screen::Generic9x4, 36)
-    } else if count <= 21 {
-        (Screen::Generic9x5, 45)
-    } else {
-        (Screen::Generic9x6, 54)
-    }
+fn screen_for_count(_count: usize) -> (Screen, usize) {
+    // Use a uniform 54-slot double chest across all NXEssentials GUIs.
+    (Screen::Generic9x6, 54)
 }
 
 fn content_slots(total_slots: usize) -> Vec<usize> {
@@ -200,21 +208,24 @@ async fn finalize_gui(
     total_slots: usize,
     slots: Vec<Option<ItemStack>>,
     actions: HashMap<i16, GuiAction>,
-) -> (Gui, OpenMenu) {
+) -> BuiltGui {
     let gui = Gui::new(screen, title_component(title_raw));
     gui.set_allow_grab_items(false).await;
     gui.set_allow_put_items(false).await;
-    let inv = gui.get_inventory().await;
-    inv.set_all_items(slots).await;
-    (
+    let inv = Arc::new(gui.get_inventory().await);
+    BuiltGui {
         gui,
-        OpenMenu {
+        inv: Arc::clone(&inv),
+        slots,
+        menu: OpenMenu {
             screen,
             total_slots,
             gui_gen: 0,
+            core_gen: 0,
+            inv: Some(inv),
             actions,
         },
-    )
+    }
 }
 
 pub struct KitGuiEntry {
@@ -226,7 +237,7 @@ pub async fn build_kits_gui(
     entries: &[KitGuiEntry],
     page: usize,
     cfg: &EssentialsConfig,
-) -> (Gui, OpenMenu) {
+) -> BuiltGui {
     let total_pages = entries.len().div_ceil(GUI_PAGE_SIZE).max(1);
     let cur = page.clamp(1, total_pages);
     let start = cur.saturating_sub(1).saturating_mul(GUI_PAGE_SIZE);
@@ -283,7 +294,7 @@ pub async fn build_warps_gui(
     warps: &[(String, Location)],
     page: usize,
     cfg: &EssentialsConfig,
-) -> (Gui, OpenMenu) {
+) -> BuiltGui {
     let total_pages = warps.len().div_ceil(GUI_PAGE_SIZE).max(1);
     let cur = page.clamp(1, total_pages);
     let start = cur.saturating_sub(1).saturating_mul(GUI_PAGE_SIZE);
@@ -326,7 +337,7 @@ pub async fn build_homes_gui(
     homes: &[(String, Location)],
     page: usize,
     cfg: &EssentialsConfig,
-) -> (Gui, OpenMenu) {
+) -> BuiltGui {
     let total_pages = homes.len().div_ceil(GUI_PAGE_SIZE).max(1);
     let cur = page.clamp(1, total_pages);
     let start = cur.saturating_sub(1).saturating_mul(GUI_PAGE_SIZE);
@@ -371,7 +382,7 @@ pub async fn build_claims_gui(
     remaining: u64,
     page: usize,
     cfg: &EssentialsConfig,
-) -> (Gui, OpenMenu) {
+) -> BuiltGui {
     let total_pages = claims.len().div_ceil(GUI_PAGE_SIZE).max(1);
     let cur = page.clamp(1, total_pages);
     let start = cur.saturating_sub(1).saturating_mul(GUI_PAGE_SIZE);
@@ -453,7 +464,7 @@ pub async fn build_baltop_gui(
     symbol: &str,
     fmt_money: fn(i64, &str) -> String,
     cfg: &EssentialsConfig,
-) -> (Gui, OpenMenu) {
+) -> BuiltGui {
     let (screen, total) = screen_for_count(rows.len().max(1));
     let (mut slots, close_slot) = build_frame(total, cfg).await;
     let mut actions = HashMap::new();
@@ -506,4 +517,56 @@ pub async fn build_baltop_gui(
     }
     add_nav_arrows(&mut slots, &mut actions, total, GuiPageKind::Baltop, page, total_pages, cfg.lang).await;
     finalize_gui(&cfg.baltop_gui_title, screen, total, slots, actions).await
+}
+
+pub struct RenderedMenuButton {
+    pub slot: usize,
+    pub icon: String,
+    pub name: String,
+    pub lore: Vec<String>,
+    pub glint: bool,
+    pub action: MenuAction,
+    pub close_on_click: bool,
+}
+
+pub async fn build_server_menu_gui(
+    title_raw: &str,
+    buttons: &[RenderedMenuButton],
+    cfg: &EssentialsConfig,
+) -> BuiltGui {
+    let (screen, total) = (Screen::Generic9x6, 54);
+    let (mut slots, close_slot) = build_frame(total, cfg).await;
+    let mut actions = HashMap::new();
+    actions.insert(close_slot as i16, GuiAction::Close);
+
+    for btn in buttons {
+        if btn.slot >= total || btn.slot == close_slot {
+            continue;
+        }
+        let name = parse_styled_segments(&btn.name, true, COLOR_WHITE).0;
+        let lore: Vec<TextComponent> = btn
+            .lore
+            .iter()
+            .map(|l| parse_styled_segments(l, true, COLOR_CREAM).0)
+            .collect();
+        slots[btn.slot] = Some(make_item(&btn.icon, 1, name, lore, btn.glint).await);
+        let mapped = match &btn.action {
+            MenuAction::Command(cmd) => Some(GuiAction::RunCommand {
+                cmd: cmd.clone(),
+                close_on_click: btn.close_on_click,
+            }),
+            MenuAction::OpenKits => Some(GuiAction::OpenPage(GuiPageKind::Kits, 1)),
+            MenuAction::OpenWarps => Some(GuiAction::OpenPage(GuiPageKind::Warps, 1)),
+            MenuAction::OpenHomes => Some(GuiAction::OpenPage(GuiPageKind::Homes, 1)),
+            MenuAction::OpenClaims => Some(GuiAction::OpenPage(GuiPageKind::Claims, 1)),
+            MenuAction::OpenBaltop => Some(GuiAction::OpenPage(GuiPageKind::Baltop, 1)),
+            MenuAction::Close => Some(GuiAction::Close),
+            MenuAction::None => None,
+        };
+        if let Some(act) = mapped {
+            actions.insert(btn.slot as i16, act);
+        }
+    }
+
+    finalize_gui(title_raw, screen, total, slots, actions).await
 }

@@ -615,138 +615,51 @@ impl TpaQueue {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct RtpRng {
-    state: u64,
+pub type TempForcedMap = HashMap<(String, i32, i32), u64>;
+
+pub fn serialize_temp_forced(map: &TempForcedMap) -> String {
+    let mut keys: Vec<&(String, i32, i32)> = map.keys().collect();
+    keys.sort_unstable();
+    let mut out = String::new();
+    for k in keys {
+        out.push_str(&format!("{}\t{}\t{}\n", sanitize_field(&k.0), k.1, k.2));
+    }
+    out
 }
 
-impl RtpRng {
-    pub fn new(seed: u64) -> Self {
-        let s = if seed == 0 {
-            0x9E37_79B9_7F4A_7C15
-        } else {
-            seed
-        };
-        Self { state: s }
-    }
-
-    pub fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.state = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    pub fn next_f64(&mut self) -> f64 {
-        const INV: f64 = 1.0 / ((1u64 << 53) as f64);
-        ((self.next_u64() >> 11) as f64) * INV
-    }
-}
-
-pub fn sample_rtp_xz(
-    rng: &mut RtpRng,
-    center_x: f64,
-    center_z: f64,
-    min_radius: i32,
-    max_radius: i32,
-    border: Option<(f64, f64, f64)>,
-) -> Option<(i32, i32)> {
-    let min_r = (min_radius.max(0)) as f64;
-    let mut max_r = (max_radius.max(min_radius + 16)) as f64;
-    let mut cx = center_x;
-    let mut cz = center_z;
-
-    if let Some((bx, bz, diameter)) = border {
-        let half = (diameter * 0.5 - 16.0).max(0.0);
-        if half <= 8.0 {
-            return None;
+pub fn parse_temp_forced(text: &str) -> TempForcedMap {
+    let mut out = TempForcedMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
         }
-        let dx = (cx - bx).abs();
-        let dz = (cz - bz).abs();
-        let avail = (half - dx.max(dz)).max(0.0);
-        if avail < min_r {
-            cx = bx;
-            cz = bz;
-            max_r = max_r.min(half);
-        } else {
-            max_r = max_r.min(avail);
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() != 3 || cols[0].is_empty() {
+            continue;
         }
-        if max_r < min_r {
-            let r = half * rng.next_f64().sqrt();
-            let angle = rng.next_f64() * std::f64::consts::TAU;
-            return Some((
-                (bx + angle.cos() * r).round() as i32,
-                (bz + angle.sin() * r).round() as i32,
-            ));
+        let Ok(cx) = cols[1].parse::<i32>() else { continue };
+        let Ok(cz) = cols[2].parse::<i32>() else { continue };
+        out.insert((cols[0].to_string(), cx, cz), 0);
+    }
+    out
+}
+
+pub fn load_temp_forced(data_dir: &Path) -> TempForcedMap {
+    fs::read_to_string(data_dir.join("temp_forced_chunks.tsv"))
+        .map(|s| parse_temp_forced(&s))
+        .unwrap_or_default()
+}
+
+pub fn save_temp_forced(data_dir: &Path, map: &TempForcedMap) -> Result<(), String> {
+    let target = data_dir.join("temp_forced_chunks.tsv");
+    if map.is_empty() {
+        if target.exists() {
+            let _ = fs::remove_file(&target);
         }
+        return Ok(());
     }
-
-    let r_sq = min_r * min_r + rng.next_f64() * (max_r * max_r - min_r * min_r);
-    let r = r_sq.sqrt();
-    let angle = rng.next_f64() * std::f64::consts::TAU;
-    let x = (cx + angle.cos() * r).round() as i32;
-    let z = (cz + angle.sin() * r).round() as i32;
-    Some((x, z))
-}
-
-fn bare_block_name(name: &str) -> &str {
-    name.trim()
-        .strip_prefix("minecraft:")
-        .unwrap_or(name.trim())
-}
-
-pub fn is_hazard_block(block_name: &str) -> bool {
-    let lower = block_name.trim().to_ascii_lowercase();
-    matches!(
-        bare_block_name(&lower),
-        "lava"
-            | "flowing_lava"
-            | "water"
-            | "flowing_water"
-            | "magma_block"
-            | "cactus"
-            | "fire"
-            | "soul_fire"
-            | "campfire"
-            | "soul_campfire"
-            | "sweet_berry_bush"
-            | "powder_snow"
-            | "wither_rose"
-            | "cobweb"
-            | "pointed_dripstone"
-            | "bubble_column"
-            | "end_portal"
-            | "nether_portal"
-            | "end_gateway"
-            | "lava_cauldron"
-            | "big_dripleaf"
-            | "scaffolding"
-    )
-}
-
-pub fn is_safe_rtp_spot(
-    ground_solid: bool,
-    ground_liquid: bool,
-    ground_name: &str,
-    feet_solid: bool,
-    feet_liquid: bool,
-    feet_name: &str,
-    head_solid: bool,
-    head_liquid: bool,
-    head_name: &str,
-) -> bool {
-    if !ground_solid || ground_liquid || is_hazard_block(ground_name) {
-        return false;
-    }
-    if feet_solid || feet_liquid || is_hazard_block(feet_name) {
-        return false;
-    }
-    if head_solid || head_liquid || is_hazard_block(head_name) {
-        return false;
-    }
-    true
+    atomic_write(data_dir, "temp_forced_chunks.tsv", &serialize_temp_forced(map))
 }
 
 pub fn moved_beyond(start: (f64, f64, f64), now: (f64, f64, f64), threshold: f64) -> bool {
@@ -876,54 +789,17 @@ mod tests {
         assert_eq!(clean_nick("§aBad", 8), None);
         assert_eq!(clean_nick("&kBad", 8), None);
         assert_eq!(clean_nick("\u{202E}Spoof", 8), None);
-        assert!(is_hazard_block("MINECRAFT:NETHER_PORTAL"));
-        assert!(is_hazard_block("lava_cauldron"));
         assert!(moved_beyond((0.0, 0.0, 0.0), (f64::NAN, 0.0, 0.0), 0.25));
     }
 
     #[test]
-    fn rtp_sampling_and_safety() {
-        let mut rng = RtpRng::new(42);
-        for _ in 0..50 {
-            let (x, z) = sample_rtp_xz(&mut rng, 0.0, 0.0, 200, 1000, Some((0.0, 0.0, 1200.0)))
-                .expect("point within border");
-            let d = ((x as f64).powi(2) + (z as f64).powi(2)).sqrt();
-            assert!((199.0..=586.0).contains(&d), "dist={d}");
-        }
-        assert!(is_safe_rtp_spot(
-            true,
-            false,
-            "minecraft:grass_block",
-            false,
-            false,
-            "minecraft:air",
-            false,
-            false,
-            "minecraft:short_grass",
-        ));
-        assert!(!is_safe_rtp_spot(
-            true,
-            false,
-            "minecraft:magma_block",
-            false,
-            false,
-            "minecraft:air",
-            false,
-            false,
-            "minecraft:air",
-        ));
-        assert!(!is_safe_rtp_spot(
-            true,
-            false,
-            "minecraft:stone",
-            false,
-            true,
-            "minecraft:water",
-            false,
-            false,
-            "minecraft:air",
-        ));
+    fn moved_and_temp_forced_roundtrip() {
         assert!(moved_beyond((0.0, 64.0, 0.0), (0.4, 64.0, 0.0), 0.25));
         assert!(!moved_beyond((0.0, 64.0, 0.0), (0.1, 64.0, 0.1), 0.25));
+
+        let mut tf = TempForcedMap::new();
+        tf.insert(("world".into(), -3, 12), 999);
+        let parsed_tf = parse_temp_forced(&serialize_temp_forced(&tf));
+        assert_eq!(parsed_tf.get(&("world".into(), -3, 12)), Some(&0));
     }
 }

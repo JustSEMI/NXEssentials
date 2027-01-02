@@ -3,8 +3,10 @@ mod config;
 mod economy;
 mod gui;
 mod kits;
+mod menu;
 mod ranks;
 mod richtext;
+mod rtp;
 mod store;
 
 use std::collections::{HashMap, HashSet};
@@ -25,11 +27,13 @@ use pumpkin_plugin_api::{
     common::{BlockPos, GameMode, RgbColor},
     enchantment::Enchantment,
     events::{
-        BlockBreakEvent, BlockBurnEvent, BlockExplodeEvent, BlockFromToEvent,
-        BlockPistonExtendEvent, BlockPistonRetractEvent, BlockPlaceEvent,
-        EntityDamageByEntityEvent, EntityDamageEvent, EntityExplodeEvent, InventoryClickEvent,
-        InventoryCloseEvent, InventoryMoveItemEvent, PlayerBucketEmptyEvent, PlayerBucketFillEvent,
-        PlayerChangedWorldEvent, PlayerChatEvent, PlayerCommandPreprocessEvent, PlayerDeathEvent,
+        BedrockFormResponseEvent, BlockBreakEvent, BlockBurnEvent, BlockExplodeEvent,
+        BlockFromToEvent, BlockPistonExtendEvent, BlockPistonRetractEvent, BlockPlaceEvent,
+        DialogClickActionEvent, EntityDamageByEntityEvent, EntityDamageEvent, EntityExplodeEvent,
+        InventoryClickEvent, InventoryCloseEvent, InventoryDragEvent, InventoryMoveItemEvent,
+        PlayerBucketEmptyEvent,
+        PlayerBucketFillEvent, PlayerChangedWorldEvent, PlayerChatEvent,
+        PlayerCommandPreprocessEvent, PlayerDeathEvent, PlayerDropItemEvent,
         PlayerInteractEntityEvent, PlayerInteractEvent, PlayerJoinEvent, PlayerLeaveEvent,
         PlayerMoveEvent, PlayerPermissionCheckEvent, PlayerRespawnEvent, SignChangeEvent,
     },
@@ -38,6 +42,7 @@ use pumpkin_plugin_api::{
         biomes::Biome,
         entity_types::EntityType,
         event::InteractAction,
+        forms::{Form, SimpleForm, SimpleFormButton},
         sounds::{Sound, SoundCategory},
         world::{World, WorldSpawnLocation, get_block_by_name},
     },
@@ -58,26 +63,39 @@ use crate::config::{
 };
 use crate::economy::{
     BalanceRecord, BalancesMap, deposit_delta as eco_deposit_delta,
-    ensure_account as eco_ensure_account, format_money, get_balance as eco_get_balance,
-    load_balances, save_balances, set_balance as eco_set_balance, transfer as eco_transfer,
+    ensure_account as eco_ensure_account, format_money, format_money_compact,
+    get_balance as eco_get_balance,
+    is_uuid_hex as is_eco_uuid_hex, load_balances, migrate_legacy_account as eco_migrate_account,
+    save_balances, set_balance as eco_set_balance, transfer as eco_transfer,
     withdraw as eco_withdraw,
 };
 use crate::gui::{
-    GuiAction, GuiPageKind, KitGuiEntry, OpenMenu, build_baltop_gui, build_claims_gui,
-    build_homes_gui, build_kits_gui, build_warps_gui,
+    GuiAction, GuiPageKind, KitGuiEntry, OpenMenu, RenderedMenuButton, build_baltop_gui,
+    build_claims_gui, build_homes_gui, build_kits_gui, build_server_menu_gui, build_warps_gui,
 };
 use crate::kits::{
     KitDef, KitStore, load_or_create_kits, normalize_kit_name, save_kit_cooldowns,
+};
+use crate::menu::{
+    DialogBodyItem, DialogButton, DialogSpan, MENU_DIALOG_ACTION_PREFIX, MenuAction, MenuConfig,
+    MenuStyle, SHOW_DIALOG_PLAY_PACKET_ID, build_dialog_divider,
+    build_multi_action_dialog_payload, expand_menu_placeholders, load_or_create_menu,
+    sanitize_dialog_action_id,
 };
 use crate::ranks::{
     RANK_OPTIONS_HINT, RankDef, RankStore, clean_prefix, load_or_create_ranks_with_warnings,
     normalize_rank_name, save_assignments, save_ranks,
 };
+use crate::rtp::{
+    CircleLayer, DEFAULT_ACCENT_RGB, DEFAULT_MID_RGB, DEFAULT_PRIMARY_RGB, RtpRng, blend_rgb,
+    build_burst_ring, build_circle_frame, dust_packet_bytes, is_flat_heights, is_hazard_block,
+    is_leaf_block, is_safe_rtp_spot, is_within_rtp_band, parse_hex_rgb, sample_rtp_xz,
+};
 use crate::store::{
-    Cooldowns, HomesMap, Location, RtpRng, SeenMap, SeenRecord, TpaKind, TpaQueue, TpaRequest,
-    WarpsMap, clean_nick, format_duration, is_safe_rtp_spot, load_homes, load_hub, load_seen,
-    load_spawn, load_warps, moved_beyond, normalize_key, normalize_username, sample_rtp_xz,
-    save_homes, save_hub, save_seen, save_spawn, save_warps,
+    Cooldowns, HomesMap, Location, SeenMap, SeenRecord, TempForcedMap, TpaKind, TpaQueue,
+    TpaRequest, WarpsMap, clean_nick, format_duration, load_homes, load_hub, load_seen,
+    load_spawn, load_temp_forced, load_warps, moved_beyond, normalize_key, normalize_username,
+    save_homes, save_hub, save_seen, save_spawn, save_temp_forced, save_warps,
 };
 
 type UuidKey = (u64, u64);
@@ -177,6 +195,9 @@ struct PendingTeleport {
     last_shown_rem: u64,
     target: PendingTarget,
     bypass_cd: bool,
+    show_circle: bool,
+    circle_elapsed_ticks: u32,
+    circle_total_ticks: u32,
 }
 
 struct RuntimeState {
@@ -193,6 +214,7 @@ struct RuntimeState {
     claim_markers: HashMap<UuidKey, (u64, String, Vec<BlockPos>)>,
     claim_bypass: HashSet<UuidKey>,
     open_guis: HashMap<UuidKey, OpenMenu>,
+    open_forms: HashMap<UuidKey, (u32, Vec<String>)>,
     suppress_closes: HashMap<UuidKey, u32>,
     last_back: HashMap<UuidKey, Location>,
     cooldowns: Cooldowns,
@@ -206,6 +228,7 @@ struct RuntimeState {
     online_by_lower: HashMap<String, Uuid>,
     nxvar_last_warps: Option<usize>,
     nxvar_last_player: HashMap<UuidKey, String>,
+    temp_forced_chunks: HashMap<(String, i32, i32), u64>,
     dirty: DirtyFlags,
 }
 
@@ -229,6 +252,7 @@ impl RuntimeState {
             claim_markers: HashMap::new(),
             claim_bypass: HashSet::new(),
             open_guis: HashMap::new(),
+            open_forms: HashMap::new(),
             suppress_closes: HashMap::new(),
             last_back: HashMap::new(),
             cooldowns: Cooldowns::default(),
@@ -242,6 +266,7 @@ impl RuntimeState {
             online_by_lower: HashMap::new(),
             nxvar_last_warps: None,
             nxvar_last_player: HashMap::new(),
+            temp_forced_chunks: HashMap::new(),
             dirty: DirtyFlags::default(),
         }
     }
@@ -289,9 +314,14 @@ static STARTUP_PERMS: LazyLock<Mutex<HashMap<String, PermRule>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static RANKS: LazyLock<Mutex<RankStore>> = LazyLock::new(|| Mutex::new(RankStore::default()));
 static KITS: LazyLock<Mutex<KitStore>> = LazyLock::new(|| Mutex::new(KitStore::default()));
+static MENU_CFG: LazyLock<Mutex<Arc<MenuConfig>>> =
+    LazyLock::new(|| Mutex::new(Arc::new(MenuConfig::default())));
+static MENU_OPEN_DEBOUNCE: LazyLock<Mutex<HashMap<UuidKey, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static DATA_DIR: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
 static STATE: LazyLock<Mutex<RuntimeState>> = LazyLock::new(|| Mutex::new(RuntimeState::new()));
 static TICK_TASK_ID: LazyLock<Mutex<Option<u32>>> = LazyLock::new(|| Mutex::new(None));
+static CIRCLE_TASK_ID: LazyLock<Mutex<Option<u32>>> = LazyLock::new(|| Mutex::new(None));
 static VARS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static VARS_TICK_COUNTER: AtomicU64 = AtomicU64::new(0);
 static MARKER_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -303,6 +333,438 @@ fn current_config() -> Arc<EssentialsConfig> {
         .lock()
         .map(|c| Arc::clone(&c.cfg))
         .unwrap_or_else(|_| Arc::new(EssentialsConfig::default()))
+}
+
+fn current_menu() -> Arc<MenuConfig> {
+    MENU_CFG
+        .lock()
+        .map(|m| Arc::clone(&m))
+        .unwrap_or_else(|_| Arc::new(MenuConfig::default()))
+}
+
+fn plain_menu_item_name(raw: &str) -> String {
+    parse_styled_segments(raw, true, COLOR_WHITE).0.get_text()
+}
+
+async fn is_menu_join_item(item: &ItemStack, menu_cfg: &MenuConfig) -> bool {
+    if !menu_cfg.join_item_enabled {
+        return false;
+    }
+    let key = normalize_item_id(&item.get_registry_key().await);
+    if key != normalize_item_id(&menu_cfg.join_item_material) {
+        return false;
+    }
+    let expected = plain_menu_item_name(&menu_cfg.join_item_name);
+    let actual = item
+        .get_custom_name()
+        .await
+        .map(|t| t.get_text())
+        .unwrap_or_default();
+    !expected.is_empty() && actual == expected
+}
+
+async fn ensure_join_menu_item(player: &Player, menu_cfg: &MenuConfig) {
+    if !menu_cfg.join_item_enabled {
+        return;
+    }
+    let inv = player.get_inventory();
+    for maybe in inv.get_storage_contents() {
+        if let Some(it) = maybe
+            && is_menu_join_item(&it, menu_cfg).await
+        {
+            return;
+        }
+    }
+    let item = ItemStack::of(&menu_cfg.join_item_material, 1);
+    let name_comp = parse_styled_segments(&menu_cfg.join_item_name, true, COLOR_WHITE).0;
+    item.set_custom_name(Some(name_comp)).await;
+    if !menu_cfg.join_item_lore.is_empty() {
+        let lore: Vec<TextComponent> = menu_cfg
+            .join_item_lore
+            .iter()
+            .map(|l| parse_styled_segments(l, true, COLOR_CREAM).0)
+            .collect();
+        item.set_lore(lore).await;
+    }
+    let preferred = menu_cfg.join_item_slot.min(8) as u32;
+    let base_inv = inv.as_inventory();
+    if base_inv.get_item(preferred).is_none() {
+        base_inv.set_item(preferred, Some(item)).await;
+    } else {
+        let _ = inv.give_item(item, false).await;
+    }
+}
+
+fn raw_to_dialog_spans(raw: &str, default_color: RgbColor) -> Vec<DialogSpan> {
+    let base = crate::richtext::HexRgb {
+        r: default_color.r,
+        g: default_color.g,
+        b: default_color.b,
+    };
+    crate::richtext::parse_styled_spans(raw, base)
+        .into_iter()
+        .map(|s| DialogSpan {
+            text: s.text,
+            color_hex: format!("#{:02x}{:02x}{:02x}", s.color.r, s.color.g, s.color.b),
+            bold: s.bold,
+            italic: s.italic,
+            strikethrough: false,
+        })
+        .collect()
+}
+
+fn lines_to_dialog_spans(lines: &[String], default_color: RgbColor) -> Vec<DialogSpan> {
+    let mut out = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            out.push(DialogSpan::plain("\n", ""));
+        }
+        out.extend(raw_to_dialog_spans(line, default_color));
+    }
+    out
+}
+
+async fn execute_menu_button_action(
+    server_ref: &Server,
+    player: &Player,
+    btn_id: &str,
+    cfg: &EssentialsConfig,
+) {
+    match btn_id {
+        "__info_menu__" => {
+            if player.has_permission(perm_node("menu")).await {
+                play_sound(player, Sound::UiButtonClick, 0.5, 1.05);
+                open_server_menu(server_ref, player, cfg).await;
+            }
+            return;
+        }
+        "__info_discord__" => {
+            if player.has_permission(perm_node("discord")).await {
+                play_sound(player, Sound::UiButtonClick, 0.5, 1.05);
+                player.send_system_message(send_link_component(cfg, LinkKind::Discord), false);
+            }
+            return;
+        }
+        "__info_store__" => {
+            if player.has_permission(perm_node("store")).await {
+                play_sound(player, Sound::UiButtonClick, 0.5, 1.05);
+                player.send_system_message(send_link_component(cfg, LinkKind::Store), false);
+            }
+            return;
+        }
+        "__info_rules__" => {
+            if player.has_permission(perm_node("rules")).await {
+                play_sound(player, Sound::UiButtonClick, 0.5, 1.05);
+                let _ = player.perform_command("rules".to_string()).await;
+            }
+            return;
+        }
+        _ => {}
+    }
+    let menu_cfg = current_menu();
+    let Some(btn) = menu_cfg
+        .buttons
+        .iter()
+        .find(|b| b.id == btn_id || sanitize_dialog_action_id(&b.id) == btn_id)
+        .cloned()
+    else {
+        return;
+    };
+    if !btn.requires_plugin.is_empty() {
+        let has_plugin = server_ref
+            .get_all_permissions()
+            .into_iter()
+            .any(|p| p.node.starts_with(&btn.requires_plugin));
+        if !has_plugin {
+            return;
+        }
+    }
+    if !btn.permission.is_empty() && !player.has_permission(btn.permission.clone()).await {
+        send_err(
+            player,
+            rgb_text(
+                tr(cfg.lang, "You do not have permission for this action.", "Kamu tidak punya izin untuk aksi ini."),
+                COLOR_WARN,
+            ),
+        );
+        return;
+    }
+    play_sound(player, Sound::UiButtonClick, 0.55, 1.1);
+    match btn.action {
+        MenuAction::Command(cmd) => {
+            let _ = player.perform_command(cmd).await;
+        }
+        MenuAction::OpenKits => open_kits_gui_page(player, 1, cfg, false).await,
+        MenuAction::OpenWarps => open_warps_gui_page(player, 1, cfg, false).await,
+        MenuAction::OpenHomes => send_homes_list_page(player, 1, cfg).await,
+        MenuAction::OpenClaims => send_claims_list_page(player, 1, cfg).await,
+        MenuAction::OpenBaltop => open_baltop_gui_page(player, 1, cfg, false).await,
+        MenuAction::Close | MenuAction::None => {}
+    }
+}
+
+struct MenuDialogClickHandler;
+impl EventHandler<DialogClickActionEvent> for MenuDialogClickHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, DialogClickActionEvent>) {
+        let Ok(mut ev) = event.get() else { return };
+        if ev.cancelled {
+            return;
+        }
+        let Some(raw_id) = ev.id.strip_prefix(MENU_DIALOG_ACTION_PREFIX) else {
+            return;
+        };
+        let btn_id = raw_id.to_string();
+        let pid = ev.player.get_id();
+        ev.cancelled = true;
+        let _ = event.set(ev);
+        scheduler::schedule_delayed_task(1, move |srv| async move {
+            let Some(player) = srv.get_player_by_uuid(pid) else {
+                return;
+            };
+            let cfg = current_config();
+            execute_menu_button_action(&srv, &player, &btn_id, &cfg).await;
+        });
+    }
+}
+
+struct MenuBedrockFormHandler;
+impl EventHandler<BedrockFormResponseEvent> for MenuBedrockFormHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, BedrockFormResponseEvent>) {
+        let Ok(ev) = event.get() else { return };
+        let pid = ev.player.get_id();
+        let key = uuid_key(pid);
+        let btn_ids = STATE.lock().ok().and_then(|mut st| {
+            let matches = st
+                .open_forms
+                .get(&key)
+                .is_some_and(|(fid, _)| *fid == ev.form_id);
+            if matches {
+                st.open_forms.remove(&key).map(|(_, ids)| ids)
+            } else {
+                None
+            }
+        });
+        let Some(btn_ids) = btn_ids else { return };
+        let Some(resp) = ev.response_data else { return };
+        let Ok(idx) = resp.trim().parse::<usize>() else { return };
+        let Some(btn_id) = btn_ids.get(idx).cloned() else { return };
+        scheduler::schedule_delayed_task(1, move |srv| async move {
+            let Some(player) = srv.get_player_by_uuid(pid) else {
+                return;
+            };
+            let cfg = current_config();
+            execute_menu_button_action(&srv, &player, &btn_id, &cfg).await;
+        });
+    }
+}
+
+async fn open_server_menu(server_ref: &Server, player: &Player, cfg: &EssentialsConfig) {
+    let menu_cfg = current_menu();
+    let all_perms: Vec<String> = server_ref
+        .get_all_permissions()
+        .into_iter()
+        .map(|p| p.node)
+        .collect();
+    let pname = player.get_name();
+    let uid = uuid_hex(player.get_id());
+    let rank_name = RANKS
+        .lock()
+        .ok()
+        .and_then(|rs| rs.resolve_player(&uid, &pname).map(|r| r.name.clone()))
+        .unwrap_or_else(|| "default".to_string());
+    let (bal_str, claim_blocks) = STATE
+        .lock()
+        .ok()
+        .map(|st| {
+            let bal = eco_get_balance(&st.balances, &uid, &pname, cfg.starting_balance);
+            let rem = st.claims.remaining_blocks(&uid, &pname, cfg.default_claim_blocks);
+            (format_money_compact(bal, &cfg.currency_symbol), rem)
+        })
+        .unwrap_or_else(|| (format_money_compact(0, &cfg.currency_symbol), 0));
+
+    let mut rendered = Vec::new();
+    let mut dialog_entries: Vec<(usize, String, String, String, bool, Vec<String>, MenuAction)> =
+        Vec::new();
+    for btn in &menu_cfg.buttons {
+        if !btn.requires_plugin.is_empty()
+            && !all_perms.iter().any(|p| p.starts_with(&btn.requires_plugin))
+        {
+            continue;
+        }
+        if !btn.permission.is_empty() && !player.has_permission(btn.permission.clone()).await {
+            continue;
+        }
+        let name = expand_menu_placeholders(&btn.name, &pname, &rank_name, &bal_str, claim_blocks);
+        let lore: Vec<String> = btn
+            .lore
+            .iter()
+            .map(|l| expand_menu_placeholders(l, &pname, &rank_name, &bal_str, claim_blocks))
+            .collect();
+        dialog_entries.push((
+            btn.slot,
+            btn.id.clone(),
+            btn.icon.clone(),
+            name.clone(),
+            btn.glint,
+            lore.clone(),
+            btn.action.clone(),
+        ));
+        rendered.push(RenderedMenuButton {
+            slot: btn.slot,
+            icon: btn.icon.clone(),
+            name,
+            lore,
+            glint: btn.glint,
+            action: btn.action.clone(),
+            close_on_click: btn.close_on_click,
+        });
+    }
+
+    if menu_cfg.style == MenuStyle::Dialog {
+        dialog_entries.sort_by_key(|(slot, ..)| *slot);
+        let mut body_item: Option<DialogBodyItem> = None;
+        let mut body_lines = Vec::new();
+        let mut action_buttons = Vec::new();
+        let mut action_ids = Vec::new();
+        let mut bedrock_buttons = Vec::new();
+
+        for (_, id, icon, name, glint, lore, action) in &dialog_entries {
+            if matches!(action, MenuAction::None) {
+                if body_item.is_none() && !icon.trim().is_empty() {
+                    body_item = Some(DialogBodyItem {
+                        id: icon.trim().to_ascii_lowercase(),
+                        glint: *glint,
+                    });
+                }
+                body_lines.push(name.clone());
+                body_lines.extend(lore.iter().cloned());
+                continue;
+            }
+            action_ids.push(id.clone());
+            action_buttons.push(DialogButton {
+                id: id.clone(),
+                label: raw_to_dialog_spans(name, COLOR_WHITE),
+                tooltip: lines_to_dialog_spans(lore, COLOR_CREAM),
+            });
+            let bedrock_label = crate::richtext::render_bedrock_legacy_animated(
+                name,
+                crate::richtext::HexRgb {
+                    r: COLOR_WHITE.r,
+                    g: COLOR_WHITE.g,
+                    b: COLOR_WHITE.b,
+                },
+                0,
+            );
+            bedrock_buttons.push(SimpleFormButton {
+                text: TextComponent::text(&bedrock_label),
+                image: None,
+            });
+        }
+
+        if !action_buttons.is_empty() {
+            if let Some(java_player) = player.as_java() {
+                let title_spans = raw_to_dialog_spans(&menu_cfg.title, COLOR_WHITE);
+                let body_spans = lines_to_dialog_spans(&body_lines, COLOR_CREAM);
+                let cols = menu_cfg.columns.clamp(1, 4);
+                let btn_w = menu_cfg.button_width.clamp(80, 310);
+                let full_w = cols
+                    .saturating_mul(btn_w)
+                    .saturating_add(cols.saturating_sub(1).saturating_mul(4))
+                    .clamp(100, 312);
+                let divider = if body_spans.is_empty() {
+                    Vec::new()
+                } else {
+                    build_dialog_divider(full_w)
+                };
+                let payload = build_multi_action_dialog_payload(
+                    &title_spans,
+                    menu_cfg.top_padding,
+                    body_item.as_ref(),
+                    &body_spans,
+                    &divider,
+                    &action_buttons,
+                    tr(cfg.lang, "✖ Close", "✖ Tutup"),
+                    tr(cfg.lang, "Click or press Esc.", "Klik atau tekan Esc."),
+                    menu_cfg.columns,
+                    menu_cfg.button_width,
+                );
+                java_player.send_raw_packet(SHOW_DIALOG_PLAY_PACKET_ID, &payload);
+                return;
+            } else if let Some(bedrock_player) = player.as_bedrock() {
+                let base_white = crate::richtext::HexRgb {
+                    r: COLOR_WHITE.r,
+                    g: COLOR_WHITE.g,
+                    b: COLOR_WHITE.b,
+                };
+                let title = crate::richtext::render_bedrock_legacy_animated(
+                    &menu_cfg.title,
+                    base_white,
+                    0,
+                );
+                let content = body_lines
+                    .iter()
+                    .map(|l| crate::richtext::render_bedrock_legacy_animated(l, base_white, 0))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let form_id = bedrock_player
+                    .open_form(Form::Simple(SimpleForm {
+                        title: TextComponent::text(&title),
+                        content: TextComponent::text(&content),
+                        buttons: bedrock_buttons,
+                    }))
+                    .await;
+                if let Ok(mut st) = STATE.lock() {
+                    st.open_forms.insert(uuid_key(player.get_id()), (form_id, action_ids));
+                }
+                return;
+            }
+        }
+    }
+
+    let built = build_server_menu_gui(&menu_cfg.title, &rendered, cfg).await;
+    open_ess_gui(player, built, false).await;
+}
+
+struct MenuCmd;
+impl CommandHandler for MenuCmd {
+    async fn handle(
+        &self,
+        sender: CommandSender,
+        server_ref: Server,
+        _args: ConsumedArgs,
+    ) -> std::result::Result<i32, CommandError> {
+        if !has_perm(&sender, "menu").await {
+            return Err(CommandError::PermissionDenied);
+        }
+        let cfg = current_config();
+        let player = require_player(&sender, cfg.lang)?;
+        play_sound(&player, Sound::UiButtonClick, 0.45, 1.05);
+        open_server_menu(&server_ref, &player, &cfg).await;
+        Ok(1)
+    }
+}
+
+struct MenuDropHandler;
+impl EventHandler<PlayerDropItemEvent> for MenuDropHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerDropItemEvent>) {
+        let Ok(mut ev) = event.get() else { return };
+        if ev.cancelled {
+            return;
+        }
+        let menu_cfg = current_menu();
+        if !menu_cfg.join_item_enabled {
+            return;
+        }
+        if normalize_item_id(&ev.item_name) != normalize_item_id(&menu_cfg.join_item_material) {
+            return;
+        }
+        if let Some(held) = ev.player.get_inventory().get_main_hand()
+            && is_menu_join_item(&held, &menu_cfg).await
+        {
+            ev.cancelled = true;
+            let _ = event.set(ev);
+        }
+    }
 }
 
 fn current_prefix_spans() -> Arc<Vec<crate::richtext::StyledSpan>> {
@@ -425,7 +887,20 @@ fn send_tp(player: &Player, body: TextComponent) {
     player.send_system_message(nx_tp(body), false);
 }
 
+async fn nxbar_hold(player_id: Uuid, duration_ms: u64) {
+    let uid = uuid_hex(player_id);
+    let payload = format!("nxbar:hold\t{uid}\t{duration_ms}").into_bytes();
+    let _ = pumpkin_plugin_api::host::ipc::send_ipc_message("nxcore".to_string(), payload).await;
+}
+
+fn nxbar_hold_bg(player_id: Uuid, duration_ms: u64) {
+    scheduler::schedule_delayed_task(1, move |_| async move {
+        nxbar_hold(player_id, duration_ms).await;
+    });
+}
+
 fn send_bar(player: &Player, symbol: &str, sym_color: RgbColor, text: &str, text_color: RgbColor) {
+    nxbar_hold_bg(player.get_id(), 2500);
     player.show_actionbar(
         rgb_text(symbol, sym_color)
             .add_child(rgb_text(" ", COLOR_MUTED))
@@ -645,11 +1120,12 @@ impl IdentityTemplate {
 }
 
 fn apply_identity(player: &Player, nick: &str, cfg: &EssentialsConfig) {
+    let uid = uuid_hex(player.get_id());
     let (prefix, sep) = RANKS
         .lock()
         .ok()
         .and_then(|rs| {
-            let def = rs.resolve_player(&player.get_name())?;
+            let def = rs.resolve_player(&uid, &player.get_name())?;
             Some((def.prefix.clone(), rs.prefix_separator.clone()))
         })
         .unwrap_or_default();
@@ -695,6 +1171,78 @@ fn persist_rank_assignments() {
         && let Err(err) = save_assignments(&dir, &rs)
     {
         warn!("{err}");
+    }
+}
+
+fn migrate_legacy_stores_from_seen(data_dir: &std::path::Path) {
+    let seen_entries: Vec<(String, String)> = STATE
+        .lock()
+        .ok()
+        .map(|st| {
+            st.seen
+                .values()
+                .filter(|r| is_eco_uuid_hex(r.uuid_hex.trim()))
+                .map(|r| (r.exact_name.clone(), r.uuid_hex.trim().to_ascii_lowercase()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if seen_entries.is_empty() {
+        return;
+    }
+
+    let mut migrated_bal = 0usize;
+    let mut migrated_cb = 0usize;
+    let mut bal_snap = None;
+    let mut cb_body = None;
+    if let Ok(mut st) = STATE.lock() {
+        for (name, uid) in &seen_entries {
+            if eco_migrate_account(&mut st.balances, uid, name) {
+                migrated_bal += 1;
+            }
+            if st.claims.migrate_bonus(uid, name) {
+                migrated_cb += 1;
+            }
+        }
+        if migrated_bal > 0 {
+            st.invalidate_baltop();
+            bal_snap = Some(st.balances.clone());
+        }
+        if migrated_cb > 0 {
+            cb_body = Some(st.claims.serialize_bonus());
+        }
+    }
+    if let Some(snap) = bal_snap
+        && let Err(err) = save_balances(data_dir, &snap)
+    {
+        warn!("NXEssentials failed to save migrated balances.tsv: {err}");
+    }
+    if let Some(body) = cb_body
+        && let Err(err) = save_claim_blocks_body(data_dir, &body)
+    {
+        warn!("NXEssentials failed to save migrated claim_blocks.tsv: {err}");
+    }
+
+    let mut migrated_ranks = 0usize;
+    let rank_save = RANKS.lock().ok().and_then(|mut rs| {
+        for (name, uid) in &seen_entries {
+            if rs.migrate_assignment(uid, name) {
+                migrated_ranks += 1;
+            }
+        }
+        if migrated_ranks > 0 {
+            Some(save_assignments(data_dir, &rs))
+        } else {
+            None
+        }
+    });
+    if let Some(Err(err)) = rank_save {
+        warn!("NXEssentials failed to save migrated player_ranks.tsv: {err}");
+    }
+
+    if migrated_bal > 0 || migrated_ranks > 0 || migrated_cb > 0 {
+        info!(
+            "NXEssentials migrated legacy records to UUID (balances: {migrated_bal}, ranks: {migrated_ranks}, claim_blocks: {migrated_cb})."
+        );
     }
 }
 
@@ -937,15 +1485,88 @@ impl CommandSuggestionHandler for KitNameSuggest {
     }
 }
 
-async fn open_ess_gui(player: &Player, gui: Gui, mut menu: OpenMenu) {
-    let key = uuid_key(player.get_id());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoreGuiClick {
+    Refresh,
+    Reopen,
+    Cooldown,
+    Stale,
+}
+
+async fn nxgui_open(player_id: Uuid, screen: &str) -> u64 {
+    let uid = format!("{:016x}{:016x}", player_id.high, player_id.low);
+    let payload = format!("nxgui:open\t{uid}\t{screen}").into_bytes();
+    if let Ok(Ok(bytes)) = pumpkin_plugin_api::host::ipc::send_ipc_message("nxcore".to_string(), payload).await {
+        let text = String::from_utf8_lossy(&bytes);
+        let cols: Vec<&str> = text.split('\t').collect();
+        if cols.first() == Some(&"ok")
+            && let Some(core_gen) = cols.get(1).and_then(|s| s.parse::<u64>().ok())
+        {
+            return core_gen;
+        }
+    }
+    0
+}
+
+async fn nxgui_click(player_id: Uuid, core_gen: u64) -> CoreGuiClick {
+    if core_gen == 0 {
+        return CoreGuiClick::Refresh;
+    }
+    let uid = format!("{:016x}{:016x}", player_id.high, player_id.low);
+    let payload = format!("nxgui:click\t{uid}\t{core_gen}").into_bytes();
+    if let Ok(Ok(bytes)) = pumpkin_plugin_api::host::ipc::send_ipc_message("nxcore".to_string(), payload).await {
+        let text = String::from_utf8_lossy(&bytes);
+        return match text.as_ref() {
+            "ok\trefresh" => CoreGuiClick::Refresh,
+            "ok\treopen" => CoreGuiClick::Reopen,
+            "cooldown" => CoreGuiClick::Cooldown,
+            "stale" => CoreGuiClick::Stale,
+            _ => CoreGuiClick::Refresh,
+        };
+    }
+    CoreGuiClick::Refresh
+}
+
+async fn nxgui_close(player_id: Uuid, core_gen: u64, force: bool) {
+    if core_gen == 0 {
+        return;
+    }
+    let uid = format!("{:016x}{:016x}", player_id.high, player_id.low);
+    let flag = if force { "1" } else { "0" };
+    let payload = format!("nxgui:close\t{uid}\t{core_gen}\t{flag}").into_bytes();
+    let _ = pumpkin_plugin_api::host::ipc::send_ipc_message("nxcore".to_string(), payload).await;
+}
+
+async fn open_ess_gui(player: &Player, built: crate::gui::BuiltGui, refresh_in_place: bool) {
+    let pid = player.get_id();
+    let key = uuid_key(pid);
+    if refresh_in_place {
+        let existing = STATE.lock().ok().and_then(|mut st| {
+            let cur = st.open_guis.get_mut(&key)?;
+            if cur.screen != built.menu.screen || cur.total_slots != built.menu.total_slots {
+                return None;
+            }
+            let inv = Arc::clone(cur.inv.as_ref()?);
+            cur.actions = built.menu.actions.clone();
+            Some(inv)
+        });
+        if let Some(inv) = existing {
+            inv.set_all_items(built.slots).await;
+            player.get_inventory().sync();
+            return;
+        }
+    }
+    built.inv.set_all_items(built.slots).await;
+    let core_gen = nxgui_open(pid, "Generic9x6").await;
+    let mut menu = built.menu;
     menu.gui_gen = GUI_GEN.fetch_add(1, Ordering::Relaxed);
+    menu.core_gen = core_gen;
     if let Ok(mut st) = STATE.lock() {
         if st.open_guis.insert(key, menu).is_some() {
             *st.suppress_closes.entry(key).or_insert(0) += 1;
         }
     }
-    player.open_gui(gui).await;
+    player.open_gui(built.gui).await;
 }
 
 fn clear_open_gui_for_other_screen(player: &Player) {
@@ -1075,8 +1696,9 @@ struct EssGuiCloseHandler;
 impl EventHandler<InventoryCloseEvent> for EssGuiCloseHandler {
     async fn handle(&self, _server: Server, event: EventRef<'_, InventoryCloseEvent>) {
         let Ok(ev) = event.get() else { return };
-        let key = uuid_key(ev.player.get_id());
-        if let Ok(mut st) = STATE.lock() {
+        let pid = ev.player.get_id();
+        let key = uuid_key(pid);
+        let removed_core_gen = if let Ok(mut st) = STATE.lock() {
             if let Some(skip) = st.suppress_closes.get_mut(&key)
                 && *skip > 0
             {
@@ -1086,7 +1708,31 @@ impl EventHandler<InventoryCloseEvent> for EssGuiCloseHandler {
                 }
                 return;
             }
-            st.open_guis.remove(&key);
+            st.open_guis.remove(&key).map(|m| m.core_gen)
+        } else {
+            None
+        };
+        if let Some(core_gen) = removed_core_gen {
+            nxgui_close(pid, core_gen, false).await;
+        }
+    }
+}
+
+struct EssGuiDragHandler;
+impl EventHandler<InventoryDragEvent> for EssGuiDragHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, InventoryDragEvent>) {
+        let Ok(mut ev) = event.get() else { return };
+        if ev.cancelled {
+            return;
+        }
+        let key = uuid_key(ev.player.get_id());
+        if STATE
+            .lock()
+            .ok()
+            .is_some_and(|st| st.open_guis.contains_key(&key))
+        {
+            ev.cancelled = true;
+            let _ = event.set(ev);
         }
     }
 }
@@ -1122,6 +1768,11 @@ impl EventHandler<InventoryClickEvent> for EssGuiClickHandler {
             return;
         };
         let cfg = current_config();
+        let decision = nxgui_click(pid, menu.core_gen).await;
+        if matches!(decision, CoreGuiClick::Cooldown | CoreGuiClick::Stale) {
+            return;
+        }
+        let refresh_in_place = decision != CoreGuiClick::Reopen;
         let remove_if_current = || {
             if let Ok(mut st) = STATE.lock()
                 && st.open_guis.get(&key).is_some_and(|m| m.gui_gen == menu.gui_gen)
@@ -1132,38 +1783,55 @@ impl EventHandler<InventoryClickEvent> for EssGuiClickHandler {
         match action {
             GuiAction::Close => {
                 remove_if_current();
+                nxgui_close(pid, menu.core_gen, true).await;
                 play_sound(&player, Sound::UiButtonClick, 0.5, 1.0);
                 player.close_inventory().await;
             }
             GuiAction::OpenPage(kind, page) => {
                 play_sound(&player, Sound::UiButtonClick, 0.5, 1.1);
                 match kind {
-                    GuiPageKind::Kits => open_kits_gui_page(&player, page, &cfg).await,
-                    GuiPageKind::Warps => open_warps_gui_page(&player, page, &cfg).await,
-                    GuiPageKind::Homes => send_homes_list_page(&player, page, &cfg).await,
-                    GuiPageKind::Claims => send_claims_list_page(&player, page, &cfg).await,
-                    GuiPageKind::Baltop => open_baltop_gui_page(&player, page, &cfg).await,
+                    GuiPageKind::Kits => open_kits_gui_page(&player, page, &cfg, refresh_in_place).await,
+                    GuiPageKind::Warps => open_warps_gui_page(&player, page, &cfg, refresh_in_place).await,
+                    GuiPageKind::Homes => send_homes_list_page_mode(&player, page, &cfg, refresh_in_place).await,
+                    GuiPageKind::Claims => send_claims_list_page_mode(&player, page, &cfg, refresh_in_place).await,
+                    GuiPageKind::Baltop => open_baltop_gui_page(&player, page, &cfg, refresh_in_place).await,
                 }
             }
             GuiAction::ClaimKit(name) => {
                 remove_if_current();
+                nxgui_close(pid, menu.core_gen, true).await;
                 player.close_inventory().await;
                 let _ = claim_kit_by_name(&player, &name, &cfg).await;
             }
             GuiAction::TeleportWarp(name) => {
                 remove_if_current();
+                nxgui_close(pid, menu.core_gen, true).await;
                 play_sound(&player, Sound::UiButtonClick, 0.55, 1.15);
                 player.close_inventory().await;
                 let _ = do_warp(&server_ref, &player, &name, &cfg).await;
             }
             GuiAction::TeleportHome(name) => {
                 remove_if_current();
+                nxgui_close(pid, menu.core_gen, true).await;
                 play_sound(&player, Sound::UiButtonClick, 0.55, 1.15);
                 player.close_inventory().await;
                 let _ = do_home(&server_ref, &player, &name).await;
             }
+            GuiAction::RunCommand {
+                cmd,
+                close_on_click,
+            } => {
+                remove_if_current();
+                nxgui_close(pid, menu.core_gen, true).await;
+                play_sound(&player, Sound::UiButtonClick, 0.55, 1.1);
+                if close_on_click {
+                    player.close_inventory().await;
+                }
+                let _ = player.perform_command(cmd).await;
+            }
             GuiAction::InspectClaim(id) => {
                 remove_if_current();
+                nxgui_close(pid, menu.core_gen, true).await;
                 play_sound(&player, Sound::UiButtonClick, 0.55, 1.15);
                 player.close_inventory().await;
                 let found = STATE
@@ -1199,7 +1867,7 @@ async fn send_kits_list(sender: &CommandSender, cfg: &EssentialsConfig) {
     send_kits_list_page(sender, 1, cfg).await;
 }
 
-async fn open_kits_gui_page(player: &Player, page: usize, cfg: &EssentialsConfig) {
+async fn open_kits_gui_page(player: &Player, page: usize, cfg: &EssentialsConfig, refresh_in_place: bool) {
     let defs: Vec<KitDef> = KITS
         .lock()
         .ok()
@@ -1221,8 +1889,8 @@ async fn open_kits_gui_page(player: &Player, page: usize, cfg: &EssentialsConfig
             cooldown_secs: cd_state,
         });
     }
-    let (gui, menu) = build_kits_gui(&entries, page, cfg).await;
-    open_ess_gui(player, gui, menu).await;
+    let built = build_kits_gui(&entries, page, cfg).await;
+    open_ess_gui(player, built, refresh_in_place).await;
 }
 
 async fn send_kits_list_page(sender: &CommandSender, page: usize, cfg: &EssentialsConfig) {
@@ -1230,7 +1898,7 @@ async fn send_kits_list_page(sender: &CommandSender, page: usize, cfg: &Essentia
         && cfg.kits_gui
         && let Some(player) = sender.as_player()
     {
-        open_kits_gui_page(&player, page, cfg).await;
+        open_kits_gui_page(&player, page, cfg, false).await;
         return;
     }
     let defs: Vec<KitDef> = KITS
@@ -1409,11 +2077,11 @@ impl CommandHandler for KitResetCmd {
     }
 }
 
-fn player_base_claim_blocks(name: &str, cfg: &EssentialsConfig) -> u64 {
+fn player_base_claim_blocks(uid_hex: &str, name: &str, cfg: &EssentialsConfig) -> u64 {
     RANKS
         .lock()
         .ok()
-        .and_then(|rs| rs.resolve_player(name)?.claim_blocks)
+        .and_then(|rs| rs.resolve_player(uid_hex, name)?.claim_blocks)
         .unwrap_or(cfg.default_claim_blocks)
 }
 
@@ -1810,10 +2478,46 @@ struct ClaimInteractHandler;
 impl EventHandler<PlayerInteractEvent> for ClaimInteractHandler {
     async fn handle(&self, server_ref: Server, event: EventRef<'_, PlayerInteractEvent>) {
         let Ok(mut ev) = event.get() else { return };
-        if ev.cancelled || ev.action != InteractAction::RightClickBlock {
+        if ev.cancelled {
             return;
         }
         let cfg = current_config();
+        let menu_cfg = current_menu();
+        if menu_cfg.join_item_enabled
+            && matches!(
+                ev.action,
+                InteractAction::RightClickAir | InteractAction::RightClickBlock
+            )
+            && let Some(item) = ev.player.get_item_in_hand(ev.hand)
+            && is_menu_join_item(&item, &menu_cfg).await
+        {
+            let ev_pid = ev.player.get_id();
+            let pkey = uuid_key(ev_pid);
+            let now_ns = now_unix_nanos();
+            let debounced = MENU_OPEN_DEBOUNCE.lock().ok().is_some_and(|mut m| {
+                if let Some(&prev) = m.get(&pkey)
+                    && now_ns.saturating_sub(prev) < 500_000_000
+                {
+                    return true;
+                }
+                m.insert(pkey, now_ns);
+                false
+            });
+            ev.cancelled = true;
+            let can_open = ev.player.has_permission(perm_node("menu")).await;
+            let _ = event.set(ev);
+            if !debounced
+                && can_open
+                && let Some(player) = server_ref.get_player_by_uuid(ev_pid)
+            {
+                play_sound(&player, Sound::UiButtonClick, 0.45, 1.05);
+                open_server_menu(&server_ref, &player, &cfg).await;
+            }
+            return;
+        }
+        if ev.action != InteractAction::RightClickBlock {
+            return;
+        }
         if !cfg.claims_enabled {
             return;
         }
@@ -1947,7 +2651,7 @@ impl EventHandler<PlayerInteractEvent> for ClaimInteractHandler {
                     send_info(&player, rgb_text(&msg, COLOR_CREAM));
                 }
                 Some((x1, z1)) => {
-                    let base = player_base_claim_blocks(&name, &cfg);
+                    let base = player_base_claim_blocks(&uid, &name, &cfg);
                     let now = now_unix_secs();
                     let result = STATE.lock().ok().map(|mut st| {
                         let res = st.claims.create_claim(
@@ -2511,14 +3215,26 @@ impl CommandHandler for ClaimInfoCmd {
             );
             sender.send_message(nx_divider());
         } else {
+            let tool_name = normalize_item_id(&cfg.claim_item)
+                .strip_prefix("minecraft:")
+                .unwrap_or(&cfg.claim_item)
+                .split('_')
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
             let msg = match cfg.lang {
                 Lang::En => format!(
-                    "No claim here. Right-click 2 opposite corners with {} to claim.",
-                    cfg.claim_item
+                    "No claim here. Right-click 2 opposite corners with {tool_name} to claim."
                 ),
                 Lang::Id => format!(
-                    "Belum ada klaim di sini. Klik kanan 2 pojok berseberangan dengan {} untuk klaim.",
-                    cfg.claim_item
+                    "Belum ada klaim di sini. Klik kanan 2 pojok berseberangan dengan {tool_name} untuk klaim."
                 ),
             };
             send_info(&player, rgb_text(&msg, COLOR_CREAM));
@@ -2528,9 +3244,13 @@ impl CommandHandler for ClaimInfoCmd {
 }
 
 async fn send_claims_list_page(player: &Player, page: usize, cfg: &EssentialsConfig) {
+    send_claims_list_page_mode(player, page, cfg, false).await;
+}
+
+async fn send_claims_list_page_mode(player: &Player, page: usize, cfg: &EssentialsConfig, refresh_in_place: bool) {
     let uid = uuid_hex(player.get_id());
     let name = player.get_name();
-    let base = player_base_claim_blocks(&name, cfg);
+    let base = player_base_claim_blocks(&uid, &name, cfg);
     let (owned, used, rem) = STATE
         .lock()
         .ok()
@@ -2542,8 +3262,8 @@ async fn send_claims_list_page(player: &Player, page: usize, cfg: &EssentialsCon
         })
         .unwrap_or_default();
     if cfg.gui_enabled && cfg.claims_gui {
-        let (gui, menu) = build_claims_gui(&owned, used, rem, page, cfg).await;
-        open_ess_gui(player, gui, menu).await;
+        let built = build_claims_gui(&owned, used, rem, page, cfg).await;
+        open_ess_gui(player, built, refresh_in_place).await;
         return;
     }
     player.send_system_message(nx_divider(), false);
@@ -2627,14 +3347,14 @@ impl CommandHandler for ClaimBlocksCmd {
             let p = require_player(&sender, cfg.lang)?;
             (p.get_name(), uuid_hex(p.get_id()))
         };
-        let base = player_base_claim_blocks(&target_name, &cfg);
+        let base = player_base_claim_blocks(&target_uid, &target_name, &cfg);
         let (bonus, used, total, rem) = STATE
             .lock()
             .ok()
             .map(|st| {
-                let bonus = st.claims.bonus_of(&target_name);
+                let bonus = st.claims.bonus_of(&target_uid, &target_name);
                 let (_, used, rem) = st.claims.claim_stats(&target_uid, &target_name, base);
-                let total = st.claims.total_budget(&target_name, base);
+                let total = st.claims.total_budget(&target_uid, &target_name, base);
                 (bonus, used, total, rem)
             })
             .unwrap_or((0, 0, base, base));
@@ -2803,7 +3523,7 @@ enum ClaimBlockAction {
 
 struct ClaimAdminBlocksCmd(ClaimBlockAction);
 impl CommandHandler for ClaimAdminBlocksCmd {
-    async fn handle(&self, sender: CommandSender, _server: Server, args: ConsumedArgs) -> std::result::Result<i32, CommandError> {
+    async fn handle(&self, sender: CommandSender, server_ref: Server, args: ConsumedArgs) -> std::result::Result<i32, CommandError> {
         if !has_perm(&sender, "claim.admin").await {
             return Err(CommandError::PermissionDenied);
         }
@@ -2811,16 +3531,18 @@ impl CommandHandler for ClaimAdminBlocksCmd {
         let (Some(target), Some(amount_i64)) = (get_string_arg(&args, "player"), get_i64_arg(&args, "amount")) else {
             return Err(err_cmd("Usage: /claim giveblocks|takeblocks|setblocks <player> <amount>"));
         };
+        let target_exact = resolve_exact_name(&server_ref, &target);
+        let target_uid = resolve_target_uuid_hex(&server_ref, &target);
         let amount = amount_i64.max(0) as u64;
         let updated = STATE.lock().ok().map(|mut st| match self.0 {
-            ClaimBlockAction::Give => st.claims.add_bonus(&target, amount, cfg.max_bonus_blocks),
-            ClaimBlockAction::Take => st.claims.take_bonus(&target, amount),
-            ClaimBlockAction::Set => st.claims.set_bonus(&target, amount, cfg.max_bonus_blocks),
+            ClaimBlockAction::Give => st.claims.add_bonus(&target_uid, &target_exact, amount, cfg.max_bonus_blocks),
+            ClaimBlockAction::Take => st.claims.take_bonus(&target_uid, &target_exact, amount),
+            ClaimBlockAction::Set => st.claims.set_bonus(&target_uid, &target_exact, amount, cfg.max_bonus_blocks),
         });
         if let Some(new_bonus) = updated {
             mark_dirty_claim_blocks();
             sender.send_message(nx_ok(
-                rgb_text(&target, COLOR_WHITE).add_child(rgb_text(
+                rgb_text(&target_exact, COLOR_WHITE).add_child(rgb_text(
                     &format!(" • bonus claim blocks: {new_bonus}"),
                     COLOR_CREAM,
                 )),
@@ -2905,6 +3627,35 @@ fn check_economy_enabled(sender: &CommandSender, cfg: &EssentialsConfig) -> bool
     true
 }
 
+fn sender_uuid_hex(sender: &CommandSender) -> String {
+    sender
+        .as_player()
+        .map(|p| uuid_hex(p.get_id()))
+        .unwrap_or_default()
+}
+
+fn resolve_target_uuid_hex(server_ref: &Server, raw_name: &str) -> String {
+    if let Some(p) = find_online_player(server_ref, raw_name) {
+        return uuid_hex(p.get_id());
+    }
+    let lower = normalize_username(raw_name);
+    if let Ok(st) = STATE.lock() {
+        if let Some(rec) = st.seen.get(&lower)
+            && is_eco_uuid_hex(rec.uuid_hex.trim())
+        {
+            return rec.uuid_hex.trim().to_ascii_lowercase();
+        }
+        if let Some(rec) = st
+            .balances
+            .values()
+            .find(|r| r.username_lower == lower && is_eco_uuid_hex(&r.uuid_hex))
+        {
+            return rec.uuid_hex.clone();
+        }
+    }
+    String::new()
+}
+
 fn resolve_exact_name(server_ref: &Server, raw_name: &str) -> String {
     if let Some(p) = find_online_player(server_ref, raw_name) {
         return p.get_name();
@@ -2912,6 +3663,9 @@ fn resolve_exact_name(server_ref: &Server, raw_name: &str) -> String {
     let lower = normalize_username(raw_name);
     if let Ok(st) = STATE.lock() {
         if let Some(rec) = st.balances.get(&lower) {
+            return rec.exact_name.clone();
+        }
+        if let Some(rec) = st.balances.values().find(|r| r.username_lower == lower) {
             return rec.exact_name.clone();
         }
         if let Some(rec) = st.seen.get(&lower) {
@@ -2935,10 +3689,11 @@ fn known_account_exists(server_ref: &Server, raw_name: &str) -> bool {
         return true;
     }
     let lower = normalize_username(raw_name);
-    STATE
-        .lock()
-        .ok()
-        .is_some_and(|st| st.balances.contains_key(&lower) || st.seen.contains_key(&lower))
+    STATE.lock().ok().is_some_and(|st| {
+        st.balances.contains_key(&lower)
+            || st.balances.values().any(|r| r.username_lower == lower)
+            || st.seen.contains_key(&lower)
+    })
 }
 
 struct BalanceCmd(bool);
@@ -2948,25 +3703,26 @@ impl CommandHandler for BalanceCmd {
         if !check_economy_enabled(&sender, &cfg) {
             return Ok(0);
         }
-        let (target_name, is_self) = if self.0 {
+        let (target_uid, target_name, is_self) = if self.0 {
             if !has_perm(&sender, "balance.others").await {
                 return Err(CommandError::PermissionDenied);
             }
             let raw = get_string_arg(&args, "player").unwrap_or_default();
             let resolved = resolve_exact_name(&server_ref, &raw);
+            let uid = resolve_target_uuid_hex(&server_ref, &raw);
             let same = sender.is_player() && resolved.eq_ignore_ascii_case(&sender.get_name());
-            (resolved, same)
+            (uid, resolved, same)
         } else {
             if !has_perm(&sender, "balance").await {
                 return Err(CommandError::PermissionDenied);
             }
             let player = require_player(&sender, cfg.lang)?;
-            (player.get_name(), true)
+            (uuid_hex(player.get_id()), player.get_name(), true)
         };
         let bal = STATE
             .lock()
             .ok()
-            .map(|st| eco_get_balance(&st.balances, &target_name, cfg.starting_balance))
+            .map(|st| eco_get_balance(&st.balances, &target_uid, &target_name, cfg.starting_balance))
             .unwrap_or(cfg.starting_balance);
         let formatted = format_money(bal, &cfg.currency_symbol);
         let msg = if is_self {
@@ -3010,11 +3766,15 @@ impl CommandHandler for PayCmd {
             return Ok(0);
         }
         let to_name = resolve_exact_name(&server_ref, &raw_target);
+        let from_uid = uuid_hex(player.get_id());
+        let to_uid = resolve_target_uuid_hex(&server_ref, &raw_target);
         let amount = get_i64_arg(&args, "amount").unwrap_or(0);
         let res = STATE.lock().ok().map(|mut st| {
             eco_transfer(
                 &mut st.balances,
+                &from_uid,
                 &from_name,
+                &to_uid,
                 &to_name,
                 amount,
                 cfg.min_pay,
@@ -3077,7 +3837,7 @@ impl CommandHandler for PayCmd {
     }
 }
 
-async fn open_baltop_gui_page(player: &Player, req_page: usize, cfg: &EssentialsConfig) {
+async fn open_baltop_gui_page(player: &Player, req_page: usize, cfg: &EssentialsConfig, refresh_in_place: bool) {
     let (rows, page, total_pages, total_sum) = STATE
         .lock()
         .ok()
@@ -3087,18 +3847,18 @@ async fn open_baltop_gui_page(player: &Player, req_page: usize, cfg: &Essentials
         .into_iter()
         .map(|r| (r.exact_name, r.balance))
         .collect();
-    let (gui, menu) = build_baltop_gui(
+    let built = build_baltop_gui(
         &pairs,
         page,
         BALTOP_PER_PAGE,
         total_pages,
         total_sum,
         &cfg.currency_symbol,
-        format_money,
+        format_money_compact,
         cfg,
     )
     .await;
-    open_ess_gui(player, gui, menu).await;
+    open_ess_gui(player, built, refresh_in_place).await;
 }
 
 async fn send_baltop_page(sender: &CommandSender, req_page: usize, cfg: &EssentialsConfig) {
@@ -3106,7 +3866,7 @@ async fn send_baltop_page(sender: &CommandSender, req_page: usize, cfg: &Essenti
         && cfg.baltop_gui
         && let Some(player) = sender.as_player()
     {
-        open_baltop_gui_page(&player, req_page, cfg).await;
+        open_baltop_gui_page(&player, req_page, cfg, false).await;
         return;
     }
     let (rows, page, total_pages, total_sum) = STATE
@@ -3180,14 +3940,15 @@ impl CommandHandler for EcoMutateCmd {
         }
         let raw_target = get_string_arg(&args, "player").unwrap_or_default();
         let target_name = resolve_exact_name(&server_ref, &raw_target);
+        let target_uid = resolve_target_uuid_hex(&server_ref, &raw_target);
         let amount = match self.0 {
             EcoAction::Reset => cfg.starting_balance,
             _ => get_i64_arg(&args, "amount").unwrap_or(0),
         };
         let res = STATE.lock().ok().map(|mut st| match self.0 {
-            EcoAction::Give => eco_deposit_delta(&mut st.balances, &target_name, amount, cfg.starting_balance, cfg.max_balance),
-            EcoAction::Take => eco_withdraw(&mut st.balances, &target_name, amount, cfg.starting_balance).map(|b| (b, amount)),
-            EcoAction::Set | EcoAction::Reset => eco_set_balance(&mut st.balances, &target_name, amount, cfg.max_balance).map(|b| (b, amount)),
+            EcoAction::Give => eco_deposit_delta(&mut st.balances, &target_uid, &target_name, amount, cfg.starting_balance, cfg.max_balance),
+            EcoAction::Take => eco_withdraw(&mut st.balances, &target_uid, &target_name, amount, cfg.starting_balance).map(|b| (b, amount)),
+            EcoAction::Set | EcoAction::Reset => eco_set_balance(&mut st.balances, &target_uid, &target_name, amount, cfg.max_balance).map(|b| (b, amount)),
         });
         match res {
             Some(Ok((new_bal, delta))) => {
@@ -3231,10 +3992,11 @@ impl CommandHandler for EcoMutateCmd {
 }
 
 fn effective_warmup_secs(player: &Player, cfg: &EssentialsConfig) -> u64 {
+    let uid = uuid_hex(player.get_id());
     RANKS
         .lock()
         .ok()
-        .and_then(|rs| rs.resolve_player(&player.get_name()).and_then(|r| r.warmup_secs))
+        .and_then(|rs| rs.resolve_player(&uid, &player.get_name()).and_then(|r| r.warmup_secs))
         .unwrap_or(cfg.warmup_secs)
 }
 
@@ -3243,6 +4005,7 @@ fn effective_cooldown_secs(player: &Player, bucket: &str, cfg: &EssentialsConfig
         "rtp" => cfg.rtp_cooldown_secs,
         "home" => cfg.home_cooldown_secs,
         "spawn" => cfg.spawn_cooldown_secs,
+        "hub" => cfg.hub_cooldown_secs,
         "warp" => cfg.warp_cooldown_secs,
         "back" => cfg.back_cooldown_secs,
         "tpa" => cfg.tpa_cooldown_secs,
@@ -3250,18 +4013,20 @@ fn effective_cooldown_secs(player: &Player, bucket: &str, cfg: &EssentialsConfig
         "feed" => cfg.feed_cooldown_secs,
         _ => 0,
     };
+    let uid = uuid_hex(player.get_id());
     RANKS
         .lock()
         .ok()
-        .and_then(|rs| rs.resolve_player(&player.get_name()).and_then(|r| r.cooldown_override(bucket)))
+        .and_then(|rs| rs.resolve_player(&uid, &player.get_name()).and_then(|r| r.cooldown_override(bucket)))
         .unwrap_or(base)
 }
 
 async fn effective_max_homes(player: &Player, cfg: &EssentialsConfig) -> usize {
+    let uid = uuid_hex(player.get_id());
     let rank_override = RANKS
         .lock()
         .ok()
-        .and_then(|rs| rs.resolve_player(&player.get_name()).and_then(|r| r.max_homes));
+        .and_then(|rs| rs.resolve_player(&uid, &player.get_name()).and_then(|r| r.max_homes));
     if let Some(n) = rank_override {
         return n;
     }
@@ -3389,9 +4154,10 @@ fn persist_hub() {
 
 async fn can_use_warp_player(player: &Player, warp_name: &str) -> bool {
     let specific = perm_node(&format!("warp.{warp_name}"));
+    let uid = uuid_hex(player.get_id());
     let rank_check = match RANKS.lock() {
         Ok(rs) => rs
-            .resolve_player(&player.get_name())
+            .resolve_player(&uid, &player.get_name())
             .and_then(|r| r.check_permission(&specific)),
         Err(_) => return false,
     };
@@ -3548,6 +4314,279 @@ fn is_avoided_biome(biome: Biome, avoid_oceans: bool, avoid_rivers: bool) -> boo
     (avoid_oceans && ocean) || (avoid_rivers && river)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RtpChunkMode {
+    LoadedOnly,
+    GeneratedOnly,
+    AllowGenerate,
+}
+
+async fn ensure_rtp_chunk_ready(world: &World, cx: i32, cz: i32, mode: RtpChunkMode) -> bool {
+    if world.is_chunk_loaded(cx, cz) {
+        return true;
+    }
+    match mode {
+        RtpChunkMode::LoadedOnly => false,
+        RtpChunkMode::GeneratedOnly => world.load_chunk(cx, cz, false).await.is_some(),
+        RtpChunkMode::AllowGenerate => world.load_chunk(cx, cz, true).await.is_some(),
+    }
+}
+
+fn is_clear_rtp_block(world: &World, x: i32, y: i32, z: i32) -> bool {
+    let st = world.get_block_state(BlockPos { x, y, z });
+    if !st.collision_shapes.is_empty() {
+        return false;
+    }
+    st.is_air || (!st.is_solid && !st.is_liquid && !is_hazard_block(&st.block_name))
+}
+
+fn is_strict_rtp_column_at(world: &World, x: i32, y: i32, z: i32) -> bool {
+    let ground = world.get_block_state(BlockPos { x, y: y - 1, z });
+    let feet = world.get_block_state(BlockPos { x, y, z });
+    let head = world.get_block_state(BlockPos { x, y: y + 1, z });
+    let above = world.get_block_state(BlockPos { x, y: y + 2, z });
+    if !ground.is_full_cube || !ground.up_side_solid || is_leaf_block(&ground.block_name) {
+        return false;
+    }
+    if !feet.collision_shapes.is_empty()
+        || !head.collision_shapes.is_empty()
+        || !above.collision_shapes.is_empty()
+    {
+        return false;
+    }
+    if !(feet.is_air || (!feet.is_solid && !feet.is_liquid && !is_hazard_block(&feet.block_name))) {
+        return false;
+    }
+    if !(head.is_air || (!head.is_solid && !head.is_liquid && !is_hazard_block(&head.block_name))) {
+        return false;
+    }
+    if !(above.is_air
+        || (!above.is_solid && !above.is_liquid && !is_hazard_block(&above.block_name)))
+    {
+        return false;
+    }
+    is_safe_rtp_spot(
+        ground.is_solid,
+        ground.is_liquid,
+        &ground.block_name,
+        feet.is_solid,
+        feet.is_liquid,
+        &feet.block_name,
+        head.is_solid,
+        head.is_liquid,
+        &head.block_name,
+    )
+}
+
+fn persist_temp_forced() {
+    let Some(dir) = current_data_dir() else { return };
+    let snap: TempForcedMap = match STATE.lock() {
+        Ok(st) => st.temp_forced_chunks.clone(),
+        Err(_) => return,
+    };
+    if let Err(err) = save_temp_forced(&dir, &snap) {
+        warn!("NXEssentials: {err}");
+    }
+}
+
+fn pin_chunk_briefly(world: &World, world_name: &str, cx: i32, cz: i32, ttl_secs: u64) {
+    let key = (world_name.to_string(), cx, cz);
+    let expire_at = now_unix_secs().saturating_add(ttl_secs);
+    let already_pinned_by_us = STATE
+        .lock()
+        .ok()
+        .is_some_and(|st| st.temp_forced_chunks.contains_key(&key));
+    if already_pinned_by_us {
+        if let Ok(mut st) = STATE.lock() {
+            st.temp_forced_chunks.insert(key, expire_at);
+        }
+        return;
+    }
+    if world.is_chunk_force_loaded(cx, cz) {
+        return;
+    }
+    world.set_chunk_force_loaded(cx, cz, true);
+    if let Ok(mut st) = STATE.lock() {
+        st.temp_forced_chunks.insert(key, expire_at);
+    }
+    persist_temp_forced();
+}
+
+async fn check_rtp_neighbor_surface(
+    world: &World,
+    x: i32,
+    z: i32,
+    lo_y: i32,
+    hi_y: i32,
+    mode: RtpChunkMode,
+) -> Option<i32> {
+    let cx = x.div_euclid(16);
+    let cz = z.div_euclid(16);
+    if !ensure_rtp_chunk_ready(world, cx, cz, mode).await {
+        return None;
+    }
+    for y in (lo_y..=hi_y).rev() {
+        if is_strict_rtp_column_at(world, x, y, z) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+async fn try_rtp_column(
+    world: &World,
+    world_name: &str,
+    x: i32,
+    z: i32,
+    yaw: f32,
+    is_nether: bool,
+    min_y: i32,
+    max_y: i32,
+    flat_r: i32,
+    flat_delta: i32,
+    cfg: &EssentialsConfig,
+    mode: RtpChunkMode,
+) -> Option<(Location, bool)> {
+    let chunk_x = x.div_euclid(16);
+    let chunk_z = z.div_euclid(16);
+    let inside_claim = STATE
+        .lock()
+        .ok()
+        .is_some_and(|st| st.claims.claim_at(world_name, x, z).is_some());
+    if inside_claim {
+        return None;
+    }
+    if !ensure_rtp_chunk_ready(world, chunk_x, chunk_z, mode).await {
+        return None;
+    }
+    if !is_nether && (cfg.rtp_avoid_oceans || cfg.rtp_avoid_rivers) {
+        let biome = world.get_biome(BlockPos {
+            x,
+            y: world.get_sea_level().clamp(min_y, max_y - 1),
+            z,
+        });
+        if is_avoided_biome(biome, cfg.rtp_avoid_oceans, cfg.rtp_avoid_rivers) {
+            return None;
+        }
+    }
+
+    let candidates: Vec<i32> = if is_nether {
+        (32..=120).rev().collect()
+    } else {
+        let hm_top = world
+            .get_motion_blocking_height(x, z)
+            .max(world.get_top_block_y(x, z));
+        let hi = (hm_top + 8).min(max_y - 3);
+        let lo = (hm_top - 6).max(min_y + 1);
+        if hi < lo {
+            return None;
+        }
+        // Reject columns where the heightmap disagrees with solid blocks overhead.
+        if !is_clear_rtp_block(world, x, hi, z)
+            || !is_clear_rtp_block(world, x, hi + 1, z)
+            || !is_clear_rtp_block(world, x, hi + 2, z)
+        {
+            return None;
+        }
+        (lo..=hi).rev().collect()
+    };
+
+    for y in candidates {
+        if !is_strict_rtp_column_at(world, x, y, z) {
+            if !is_nether && !is_clear_rtp_block(world, x, y - 1, z) {
+                // Hit a non-clear overhead block (leaves, slab, overhang) above lower terrain.
+                break;
+            }
+            continue;
+        }
+        let loc = Location {
+            world: world_name.to_string(),
+            x: x as f64 + 0.5,
+            y: y as f64 + 0.5,
+            z: z as f64 + 0.5,
+            yaw,
+            pitch: 0.0,
+        };
+        if flat_r == 0 {
+            return Some((loc, true));
+        }
+        let mut offsets = vec![
+            (-1, 0), (1, 0), (0, -1), (0, 1),
+            (-1, -1), (-1, 1), (1, -1), (1, 1),
+        ];
+        if flat_r >= 2 {
+            offsets.extend([(-flat_r, 0), (flat_r, 0), (0, -flat_r), (0, flat_r)]);
+        }
+        let n_lo = (y - flat_delta - 2).max(min_y + 1);
+        let n_hi = (y + flat_delta + 3).min(max_y - 2);
+        let mut neighbor_ys = Vec::with_capacity(offsets.len());
+        let mut all_valid = true;
+        for (dx, dz) in offsets {
+            let Some(ny) =
+                check_rtp_neighbor_surface(world, x + dx, z + dz, n_lo, n_hi, mode).await
+            else {
+                all_valid = false;
+                break;
+            };
+            if (ny - y).abs() > flat_delta {
+                all_valid = false;
+                break;
+            }
+            neighbor_ys.push(ny);
+        }
+        if all_valid && is_flat_heights(y, &neighbor_ys, flat_delta) {
+            return Some((loc, true));
+        }
+        return Some((loc, false));
+    }
+    None
+}
+
+fn loaded_chunk_candidates(
+    world: &World,
+    center_x: f64,
+    center_z: f64,
+    player_x: f64,
+    player_z: f64,
+    min_radius: i32,
+    max_radius: i32,
+    min_player_dist: f64,
+    border: Option<(f64, f64, f64)>,
+    rng: &mut RtpRng,
+) -> Vec<(i32, i32)> {
+    let min_pd_sq = min_player_dist * min_player_dist;
+    let mut coords = Vec::new();
+    for chunk in world.get_loaded_chunks() {
+        if !chunk.is_loaded() {
+            continue;
+        }
+        let (cx, cz) = (chunk.get_x(), chunk.get_z());
+        if !is_within_rtp_band(cx, cz, center_x, center_z, min_radius, max_radius) {
+            continue;
+        }
+        let wx = (cx as f64) * 16.0 + 8.0;
+        let wz = (cz as f64) * 16.0 + 8.0;
+        let pdx = wx - player_x;
+        let pdz = wz - player_z;
+        if pdx * pdx + pdz * pdz < min_pd_sq {
+            continue;
+        }
+        if let Some((bx, bz, diam)) = border {
+            let half = (diam * 0.5 - 16.0).max(0.0);
+            if (wx - bx).abs() > half || (wz - bz).abs() > half {
+                continue;
+            }
+        }
+        coords.push((cx, cz));
+    }
+    // Fisher-Yates shuffle.
+    for i in (1..coords.len()).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        coords.swap(i, j);
+    }
+    coords
+}
+
 async fn find_safe_rtp_location(
     server_ref: &Server,
     player: &Player,
@@ -3579,10 +4618,120 @@ async fn find_safe_rtp_location(
     let min_y = world.get_min_y();
     let max_y = world.get_max_y();
     let world_name = world.get_name();
+    let yaw = player.get_yaw();
+    let (player_x, _, player_z) = player.get_position();
     let id = player.get_id();
     let mut rng = RtpRng::new(now_unix_nanos() ^ id.high ^ id.low.rotate_left(17));
+    let flat_r = cfg.rtp_flat_radius.clamp(0, 8);
+    let flat_delta = cfg.rtp_flat_max_delta.clamp(0, 4);
+    let attempts = if flat_r > 0 {
+        cfg.rtp_max_attempts.max(48)
+    } else {
+        cfg.rtp_max_attempts
+    };
+    let mut fallback: Option<Location> = None;
 
-    for _ in 0..cfg.rtp_max_attempts {
+    // Phase 1: Prefer chunks already loaded in server RAM.
+    if cfg.rtp_prefer_loaded_chunks || cfg.rtp_loaded_chunks_only {
+        let loaded_band = loaded_chunk_candidates(
+            &world,
+            center_x,
+            center_z,
+            player_x,
+            player_z,
+            cfg.rtp_min_radius,
+            cfg.rtp_max_radius,
+            16.0,
+            border,
+            &mut rng,
+        );
+        for (cx, cz) in loaded_band.into_iter().take(attempts as usize) {
+            let x = cx * 16 + 4 + (rng.next_u64() % 8) as i32;
+            let z = cz * 16 + 4 + (rng.next_u64() % 8) as i32;
+            if let Some((loc, is_flat)) = try_rtp_column(
+                &world,
+                &world_name,
+                x,
+                z,
+                yaw,
+                is_nether,
+                min_y,
+                max_y,
+                flat_r,
+                flat_delta,
+                cfg,
+                RtpChunkMode::LoadedOnly,
+            )
+            .await
+            {
+                if is_flat {
+                    return Ok(loc);
+                }
+                if fallback.is_none() {
+                    fallback = Some(loc);
+                }
+            }
+        }
+        if let Some(loc) = fallback {
+            return Ok(loc);
+        }
+        if cfg.rtp_loaded_chunks_only {
+            for min_pd in [48.0, 24.0] {
+                let loaded_near = loaded_chunk_candidates(
+                    &world,
+                    player_x,
+                    player_z,
+                    player_x,
+                    player_z,
+                    0,
+                    cfg.rtp_max_radius,
+                    min_pd,
+                    border,
+                    &mut rng,
+                );
+                for (cx, cz) in loaded_near.into_iter().take(attempts as usize) {
+                    let x = cx * 16 + 4 + (rng.next_u64() % 8) as i32;
+                    let z = cz * 16 + 4 + (rng.next_u64() % 8) as i32;
+                    if let Some((loc, is_flat)) = try_rtp_column(
+                        &world,
+                        &world_name,
+                        x,
+                        z,
+                        yaw,
+                        is_nether,
+                        min_y,
+                        max_y,
+                        flat_r,
+                        flat_delta,
+                        cfg,
+                        RtpChunkMode::LoadedOnly,
+                    )
+                    .await
+                    {
+                        if is_flat {
+                            return Ok(loc);
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(loc);
+                        }
+                    }
+                }
+                if let Some(loc) = fallback {
+                    return Ok(loc);
+                }
+            }
+            return Err(tr(
+                cfg.lang,
+                "No safe spot found in currently loaded chunks.",
+                "Belum menemukan lokasi aman di chunk yang sudah termuat.",
+            )
+            .to_string());
+        }
+    }
+
+    // Phase 2: Try already-generated chunks on disk before generating new terrain.
+    let disk_attempts = (attempts / 2).max(12);
+    for _ in 0..disk_attempts {
         let Some((x, z)) = sample_rtp_xz(
             &mut rng,
             center_x,
@@ -3598,70 +4747,78 @@ async fn find_safe_rtp_location(
             )
             .to_string());
         };
-
-        let chunk_x = x.div_euclid(16);
-        let chunk_z = z.div_euclid(16);
-        let inside_claim = STATE
-            .lock()
-            .ok()
-            .is_some_and(|st| st.claims.claim_at(&world_name, x, z).is_some());
-        if inside_claim {
-            continue;
-        }
-        if world.load_chunk(chunk_x, chunk_z, true).await.is_none() {
-            continue;
-        }
-
-        if !is_nether && (cfg.rtp_avoid_oceans || cfg.rtp_avoid_rivers) {
-            let biome = world.get_biome(BlockPos {
-                x,
-                y: world.get_sea_level().clamp(min_y, max_y - 1),
-                z,
-            });
-            if is_avoided_biome(biome, cfg.rtp_avoid_oceans, cfg.rtp_avoid_rivers) {
-                continue;
+        if let Some((loc, is_flat)) = try_rtp_column(
+            &world,
+            &world_name,
+            x,
+            z,
+            yaw,
+            is_nether,
+            min_y,
+            max_y,
+            flat_r,
+            flat_delta,
+            cfg,
+            RtpChunkMode::GeneratedOnly,
+        )
+        .await
+        {
+            if is_flat {
+                return Ok(loc);
+            }
+            if fallback.is_none() {
+                fallback = Some(loc);
             }
         }
+    }
+    if let Some(loc) = fallback {
+        return Ok(loc);
+    }
 
-        let candidates: Vec<i32> = if is_nether {
-            (32..=120).rev().collect()
-        } else {
-            let top = world
-                .get_motion_blocking_height(x, z)
-                .max(world.get_top_block_y(x, z));
-            let hi = (top + 2).min(max_y - 2);
-            let lo = (top - 4).max(min_y + 1);
-            if hi < lo {
-                continue;
-            }
-            (lo..=hi).rev().collect()
+    // Phase 3: Generate fresh chunks if loaded/existing chunks did not yield a safe spot.
+    for _ in 0..attempts {
+        let Some((x, z)) = sample_rtp_xz(
+            &mut rng,
+            center_x,
+            center_z,
+            cfg.rtp_min_radius,
+            cfg.rtp_max_radius,
+            border,
+        ) else {
+            return Err(tr(
+                cfg.lang,
+                "World border is too small for RTP.",
+                "World border terlalu kecil untuk RTP.",
+            )
+            .to_string());
         };
-
-        for y in candidates {
-            let ground = world.get_block_state(BlockPos { x, y: y - 1, z });
-            let feet = world.get_block_state(BlockPos { x, y, z });
-            let head = world.get_block_state(BlockPos { x, y: y + 1, z });
-            if is_safe_rtp_spot(
-                ground.is_solid,
-                ground.is_liquid,
-                &ground.block_name,
-                feet.is_solid,
-                feet.is_liquid,
-                &feet.block_name,
-                head.is_solid,
-                head.is_liquid,
-                &head.block_name,
-            ) {
-                return Ok(Location {
-                    world: world_name,
-                    x: x as f64 + 0.5,
-                    y: y as f64,
-                    z: z as f64 + 0.5,
-                    yaw: player.get_yaw(),
-                    pitch: 0.0,
-                });
+        if let Some((loc, is_flat)) = try_rtp_column(
+            &world,
+            &world_name,
+            x,
+            z,
+            yaw,
+            is_nether,
+            min_y,
+            max_y,
+            flat_r,
+            flat_delta,
+            cfg,
+            RtpChunkMode::AllowGenerate,
+        )
+        .await
+        {
+            if is_flat {
+                return Ok(loc);
+            }
+            if fallback.is_none() {
+                fallback = Some(loc);
             }
         }
+    }
+
+    if let Some(loc) = fallback {
+        return Ok(loc);
     }
 
     Err(tr(
@@ -3690,6 +4847,9 @@ async fn execute_teleport(
         return false;
     };
     let prev = player_location(player);
+    if cfg.tp_animation_enabled {
+        spawn_departure_burst(server_ref, player, &prev, cfg);
+    }
     if let Ok(mut st) = STATE.lock() {
         st.last_back.insert(uuid_key(player.get_id()), prev);
     }
@@ -3700,7 +4860,210 @@ async fn execute_teleport(
         .await;
     player.as_entity().set_fall_distance(0.0);
     play_sound(player, Sound::EntityEndermanTeleport, 0.65, 1.05);
+    if cfg.tp_animation_enabled {
+        spawn_arrival_burst(server_ref, player, loc, cfg);
+    }
     true
+}
+
+fn spawn_magic_circle_frame(
+    world: &World,
+    player: &Player,
+    center: (f64, f64, f64),
+    progress: f64,
+    spin_rad: f64,
+    cfg: &EssentialsConfig,
+) {
+    let primary_rgb = parse_hex_rgb(&cfg.tp_animation_color).unwrap_or(DEFAULT_PRIMARY_RGB);
+    let accent_rgb = parse_hex_rgb(&cfg.tp_animation_accent_color).unwrap_or(DEFAULT_ACCENT_RGB);
+    let mid_rgb = if primary_rgb == DEFAULT_PRIMARY_RGB && accent_rgb == DEFAULT_ACCENT_RGB {
+        DEFAULT_MID_RGB
+    } else {
+        blend_rgb(primary_rgb, accent_rgb, 0.45)
+    };
+    let primary_bytes = dust_packet_bytes(primary_rgb, 0.95);
+    let mid_bytes = dust_packet_bytes(mid_rgb, 0.78);
+    let accent_bytes = dust_packet_bytes(accent_rgb, 0.85);
+    let is_bedrock = player.as_bedrock().is_some();
+
+    let pts = build_circle_frame(center, cfg.tp_animation_radius, progress, spin_rad);
+    for (idx, pt) in pts.iter().enumerate() {
+        let pos = (pt.x, pt.y, pt.z);
+        if is_bedrock {
+            if idx % 2 == 0 {
+                let p_type = match pt.layer {
+                    CircleLayer::RuneNode | CircleLayer::InnerRing => Particle::EndRod,
+                    _ => Particle::Enchant,
+                };
+                player.spawn_particles(p_type, pos, 1, (0.0, 0.0, 0.0), 0.0);
+            }
+        } else {
+            let data = match pt.layer {
+                CircleLayer::OuterRing => &primary_bytes,
+                CircleLayer::Hexagram => &mid_bytes,
+                CircleLayer::RuneNode | CircleLayer::InnerRing | CircleLayer::RisingRing => {
+                    &accent_bytes
+                }
+            };
+            world.spawn_particle_raw(Particle::Dust, true, pos, (0.0, 0.0, 0.0), 0.0, 1, data);
+        }
+    }
+
+    if progress >= 0.32 {
+        let angle = spin_rad * 2.5;
+        let spark_r = cfg.tp_animation_radius * 0.55;
+        let spark_y = center.1 + 0.3 + (progress - 0.32) * 2.4;
+        let spark_pos = (
+            center.0 + angle.cos() * spark_r,
+            spark_y,
+            center.2 + angle.sin() * spark_r,
+        );
+        if is_bedrock {
+            player.spawn_particles(Particle::EndRod, spark_pos, 1, (0.0, 0.02, 0.0), 0.01);
+        } else {
+            world.spawn_particle_raw(Particle::EndRod, true, spark_pos, (0.0, 0.04, 0.0), 0.02, 1, &[]);
+            world.spawn_particle_raw(Particle::Enchant, true, (center.0, center.1 + 1.0, center.2), (0.7, 0.5, 0.7), 0.25, 2, &[]);
+        }
+    }
+}
+
+fn spawn_departure_burst(server_ref: &Server, player: &Player, loc: &Location, cfg: &EssentialsConfig) {
+    let Some(world) = resolve_world(server_ref, &loc.world) else {
+        return;
+    };
+    let primary_rgb = parse_hex_rgb(&cfg.tp_animation_color).unwrap_or(DEFAULT_PRIMARY_RGB);
+    let accent_rgb = parse_hex_rgb(&cfg.tp_animation_accent_color).unwrap_or(DEFAULT_ACCENT_RGB);
+    let primary_bytes = dust_packet_bytes(primary_rgb, 1.15);
+    let accent_bytes = dust_packet_bytes(accent_rgb, 0.95);
+    let is_bedrock = player.as_bedrock().is_some();
+    let pts = build_burst_ring((loc.x, loc.y, loc.z), (cfg.tp_animation_radius * 0.85).max(1.0));
+    for pt in pts {
+        let pos = (pt.x, pt.y, pt.z);
+        if is_bedrock {
+            player.spawn_particles(Particle::Portal, pos, 2, (0.05, 0.15, 0.05), 0.05);
+        } else {
+            let data = match pt.layer {
+                CircleLayer::RuneNode => &accent_bytes,
+                _ => &primary_bytes,
+            };
+            world.spawn_particle_raw(Particle::Dust, true, pos, (0.0, 0.0, 0.0), 0.0, 1, data);
+        }
+    }
+    if is_bedrock {
+        player.spawn_particles(Particle::ReversePortal, (loc.x, loc.y + 1.0, loc.z), 16, (0.35, 0.8, 0.35), 0.08);
+        player.spawn_particles(Particle::EndRod, (loc.x, loc.y + 1.0, loc.z), 10, (0.3, 0.8, 0.3), 0.06);
+    } else {
+        world.spawn_particle_raw(Particle::ReversePortal, true, (loc.x, loc.y + 1.0, loc.z), (0.35, 0.85, 0.35), 0.12, 22, &[]);
+        world.spawn_particle_raw(Particle::Portal, true, (loc.x, loc.y + 1.0, loc.z), (0.4, 0.8, 0.4), 0.45, 24, &[]);
+        world.spawn_particle_raw(Particle::EndRod, true, (loc.x, loc.y + 1.1, loc.z), (0.3, 0.8, 0.3), 0.08, 12, &[]);
+    }
+}
+
+fn spawn_ripple_ring(world: &World, player: &Player, center: (f64, f64, f64), radius: f64, scale: f32, cfg: &EssentialsConfig) {
+    let primary_rgb = parse_hex_rgb(&cfg.tp_animation_color).unwrap_or(DEFAULT_PRIMARY_RGB);
+    let accent_rgb = parse_hex_rgb(&cfg.tp_animation_accent_color).unwrap_or(DEFAULT_ACCENT_RGB);
+    let primary_bytes = dust_packet_bytes(primary_rgb, scale);
+    let accent_bytes = dust_packet_bytes(accent_rgb, (scale * 0.88).max(0.5));
+    let is_bedrock = player.as_bedrock().is_some();
+    for pt in build_burst_ring(center, radius) {
+        let pos = (pt.x, pt.y, pt.z);
+        if is_bedrock {
+            player.spawn_particles(Particle::EndRod, pos, 1, (0.0, 0.05, 0.0), 0.02);
+        } else {
+            let data = match pt.layer {
+                CircleLayer::RuneNode => &accent_bytes,
+                _ => &primary_bytes,
+            };
+            world.spawn_particle_raw(Particle::Dust, true, pos, (0.0, 0.0, 0.0), 0.0, 1, data);
+        }
+    }
+}
+
+fn spawn_arrival_burst(server_ref: &Server, player: &Player, loc: &Location, cfg: &EssentialsConfig) {
+    let Some(world) = resolve_world(server_ref, &loc.world) else {
+        return;
+    };
+    let center = (loc.x, loc.y, loc.z);
+    let is_bedrock = player.as_bedrock().is_some();
+    let r0 = (cfg.tp_animation_radius * 0.72).max(1.0);
+    spawn_ripple_ring(&world, player, center, r0, 1.2, cfg);
+    if is_bedrock {
+        player.spawn_particles(Particle::EndRod, (loc.x, loc.y + 0.9, loc.z), 12, (0.45, 0.75, 0.45), 0.06);
+        player.spawn_particles(Particle::ReversePortal, (loc.x, loc.y + 0.9, loc.z), 14, (0.4, 0.7, 0.4), 0.08);
+    } else {
+        world.spawn_particle_raw(Particle::EndRod, true, (loc.x, loc.y + 0.9, loc.z), (0.5, 0.8, 0.5), 0.07, 16, &[]);
+        world.spawn_particle_raw(Particle::ReversePortal, true, (loc.x, loc.y + 0.9, loc.z), (0.4, 0.8, 0.4), 0.1, 20, &[]);
+        world.spawn_particle_raw(Particle::Enchant, true, (loc.x, loc.y + 1.0, loc.z), (0.65, 0.75, 0.65), 0.35, 18, &[]);
+    }
+    play_sound(player, Sound::BlockAmethystBlockChime, 0.7, 1.25);
+
+    let uid = player.get_id();
+    let wname = loc.world.clone();
+    let r1 = (cfg.tp_animation_radius * 1.15).clamp(1.2, 4.0);
+    let r2 = (cfg.tp_animation_radius * 1.55).clamp(1.4, 4.0);
+    let wname_b = wname.clone();
+    scheduler::schedule_delayed_task(4, move |srv| async move {
+        let cfg = current_config();
+        if let Some(p) = srv.get_player_by_uuid(uid)
+            && let Some(w) = resolve_world(&srv, &wname)
+        {
+            spawn_ripple_ring(&w, &p, center, r1, 1.0, &cfg);
+        }
+    });
+    scheduler::schedule_delayed_task(8, move |srv| async move {
+        let cfg = current_config();
+        if let Some(p) = srv.get_player_by_uuid(uid)
+            && let Some(w) = resolve_world(&srv, &wname_b)
+        {
+            spawn_ripple_ring(&w, &p, center, r2, 0.8, &cfg);
+        }
+    });
+}
+
+fn ensure_circle_task_running() {
+    let mut slot = match CIRCLE_TASK_ID.lock() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    if slot.is_some() {
+        return;
+    }
+    let task_id = scheduler::schedule_repeating_task(0, 2, |server_ref| async move {
+        let cfg = current_config();
+        let active: Vec<(Uuid, u32, u32)> = match STATE.lock() {
+            Ok(mut st) => {
+                let mut out = Vec::new();
+                for req in st.pending_tps.values_mut() {
+                    if req.show_circle {
+                        out.push((req.uuid, req.circle_elapsed_ticks, req.circle_total_ticks));
+                        req.circle_elapsed_ticks = req.circle_elapsed_ticks.saturating_add(2);
+                    }
+                }
+                out
+            }
+            Err(_) => return,
+        };
+        if active.is_empty() {
+            if let Ok(mut s) = CIRCLE_TASK_ID.lock()
+                && let Some(id) = s.take()
+            {
+                scheduler::cancel_task(id);
+            }
+            return;
+        }
+        for (uid, elapsed, total) in active {
+            let Some(player) = server_ref.get_player_by_uuid(uid) else {
+                continue;
+            };
+            let denom = total.max(1) as f64;
+            let progress = (elapsed as f64 / denom).clamp(0.0, 1.0);
+            let spin_rad = (elapsed as f64) * 0.11;
+            let world = player.get_world();
+            let center = player.get_position();
+            spawn_magic_circle_frame(&world, &player, center, progress, spin_rad, &cfg);
+        }
+    });
+    *slot = Some(task_id);
 }
 
 async fn execute_pending_target(server_ref: &Server, req: PendingTeleport, cfg: &EssentialsConfig) {
@@ -3797,6 +5160,7 @@ async fn execute_pending_target(server_ref: &Server, req: PendingTeleport, cfg: 
                 return;
             }
             let _permit = RtpPermit;
+            nxbar_hold(player.get_id(), 6000).await;
             send_bar(
                 &player,
                 "✦",
@@ -3814,6 +5178,35 @@ async fn execute_pending_target(server_ref: &Server, req: PendingTeleport, cfg: 
             }
             match res {
                 Ok(loc) => {
+                    let bx = loc.x.floor() as i32;
+                    let by = loc.y.floor() as i32;
+                    let bz = loc.z.floor() as i32;
+                    let cx = bx.div_euclid(16);
+                    let cz = bz.div_euclid(16);
+                    let verified = if let Some(w) = resolve_world(server_ref, &loc.world) {
+                        pin_chunk_briefly(&w, &loc.world, cx, cz, 4);
+                        if !w.is_chunk_loaded(cx, cz) {
+                            let _ = w.load_chunk(cx, cz, false).await;
+                        }
+                        w.is_chunk_loaded(cx, cz) && is_strict_rtp_column_at(&w, bx, by, bz)
+                    } else {
+                        false
+                    };
+                    if !verified {
+                        set_cooldown_for_hex(&owner_hex, "rtp_fail", RTP_FAIL_COOLDOWN_SECS, req.bypass_cd);
+                        send_err(
+                            &player,
+                            rgb_text(
+                                tr(
+                                    cfg.lang,
+                                    "Destination chunk changed before teleport. Please try again.",
+                                    "Chunk tujuan berubah sebelum teleport. Silakan coba lagi.",
+                                ),
+                                COLOR_WARN,
+                            ),
+                        );
+                        return;
+                    }
                     if execute_teleport(server_ref, &player, &loc, cfg).await {
                         set_cooldown_for_hex(&owner_hex, "rtp", cooldown_secs, req.bypass_cd);
                         send_tp(
@@ -3891,7 +5284,20 @@ async fn queue_or_run_teleport(
         st.entity_to_uuid
             .insert(player.as_entity().get_id() as i32, key);
     }
-    let warmup = effective_warmup_secs(player, cfg);
+    let show_circle = cfg.tp_animation_enabled
+        && matches!(
+            (&target, cfg.tp_animation_rtp, cfg.tp_animation_tpa),
+            (PendingTarget::Rtp { .. }, true, _) | (PendingTarget::Tpa { .. }, _, true)
+        );
+    let warmup = if bypass {
+        if show_circle {
+            cfg.tp_animation_bypass_secs
+        } else {
+            0
+        }
+    } else {
+        effective_warmup_secs(player, cfg)
+    };
     let req = PendingTeleport {
         uuid: player.get_id(),
         origin_pos: player.get_position(),
@@ -3901,13 +5307,20 @@ async fn queue_or_run_teleport(
         last_shown_rem: warmup + 1,
         target,
         bypass_cd: bypass,
+        show_circle,
+        circle_elapsed_ticks: 0,
+        circle_total_ticks: (warmup as u32).saturating_mul(20),
     };
-    if bypass || warmup == 0 {
+    if warmup == 0 {
         execute_pending_target(server_ref, req, cfg).await;
         return;
     }
     if let Ok(mut st) = STATE.lock() {
         st.pending_tps.insert(key, req);
+    }
+    if show_circle {
+        ensure_circle_task_running();
+        play_sound(player, Sound::BlockAmethystBlockChime, 0.65, 0.85);
     }
     send_tp(
         player,
@@ -3916,6 +5329,7 @@ async fn queue_or_run_teleport(
             .add_child(rgb_text(" • ", COLOR_MUTED))
             .add_child(rgb_text(tr(cfg.lang, "Stand still!", "Jangan bergerak!"), COLOR_MUTED)),
     );
+    nxbar_hold(player.get_id(), warmup.saturating_mul(1000).saturating_add(2500)).await;
     player.show_actionbar(warmup_bar(warmup, warmup, cfg.lang));
     play_sound(player, Sound::UiButtonClick, 0.45, 1.2);
 }
@@ -3970,99 +5384,139 @@ fn sanitize_nxvar_val(raw: &str) -> String {
         .collect()
 }
 
+fn ipc_reply_requests_reregister(reply: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(reply).to_ascii_lowercase();
+    lower.contains("not registered")
+        || lower.contains("unregistered")
+        || lower.contains("unknown plugin")
+        || lower.contains("unknown namespace")
+        || lower.starts_with("err")
+}
+
+async fn ensure_nxvars_registered() -> bool {
+    if VARS_REGISTERED.load(Ordering::Relaxed) {
+        return true;
+    }
+    let reg = b"nxvar:register\tnxessentials\trank,rank_prefix,nick,balance,balance_full,balance_raw,homes,max_homes,afk,warps,claim_blocks,claim_used,claims\tNXEssentials ranks, economy, homes, claims, and status".to_vec();
+    match pumpkin_plugin_api::host::ipc::send_ipc_message("nxcore".to_string(), reg).await {
+        Ok(Ok(reply)) if !ipc_reply_requests_reregister(&reply) => {
+            VARS_REGISTERED.store(true, Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn reset_nxvars_cache() {
+    VARS_REGISTERED.store(false, Ordering::Relaxed);
+    if let Ok(mut st) = STATE.lock() {
+        st.nxvar_last_warps = None;
+        st.nxvar_last_player.clear();
+    }
+}
+
+async fn push_nxvars_warps(force: bool) {
+    let warps_count = STATE.lock().ok().map(|st| st.warps.len()).unwrap_or(0);
+    let should_send = force
+        || STATE
+            .lock()
+            .ok()
+            .is_some_and(|st| st.nxvar_last_warps != Some(warps_count));
+    if !should_send {
+        return;
+    }
+    let warps_msg = format!("nxvar:set_global\tnxessentials\twarps\t{warps_count}").into_bytes();
+    match pumpkin_plugin_api::host::ipc::send_ipc_message("nxcore".to_string(), warps_msg).await {
+        Ok(Ok(reply)) if !ipc_reply_requests_reregister(&reply) => {
+            if let Ok(mut st) = STATE.lock() {
+                st.nxvar_last_warps = Some(warps_count);
+            }
+        }
+        _ => reset_nxvars_cache(),
+    }
+}
+
+async fn push_nxvars_for_player(p: &Player, cfg: &EssentialsConfig, force: bool) {
+    let key = uuid_key(p.get_id());
+    let uid = uuid_hex(p.get_id());
+    let name = p.get_name();
+    let name_low = normalize_username(&name);
+    // Resolve rank data before locking STATE to avoid nested lock ordering.
+    let (rank_name, rank_prefix, rank_max_homes, rank_cb) = RANKS
+        .lock()
+        .ok()
+        .and_then(|rs| {
+            let r = rs.resolve_player(&uid, &name)?;
+            Some((r.name.clone(), r.prefix.clone(), r.max_homes, r.claim_blocks))
+        })
+        .unwrap_or_else(|| ("default".to_string(), String::new(), None, None));
+    let max_homes = match rank_max_homes {
+        Some(n) => n,
+        None if p.has_permission(perm_node("homes.vip")).await => cfg.vip_max_homes,
+        None => cfg.default_max_homes,
+    };
+    let base_cb = rank_cb.unwrap_or(cfg.default_claim_blocks);
+    let (bal_raw, homes_count, afk, nick, claim_rem, claim_used, claim_count) = STATE
+        .lock()
+        .ok()
+        .map(|st| {
+            let bal = eco_get_balance(&st.balances, &uid, &name, cfg.starting_balance);
+            let homes = st.homes.get(&uid).map(|m| m.len()).unwrap_or(0);
+            let afk = st.afk_players.contains(&key);
+            let nick = st
+                .seen
+                .get(&name_low)
+                .map(|r| r.nick.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| name.clone());
+            let (c_cnt, c_used, c_rem) = st.claims.claim_stats(&uid, &name, base_cb);
+            (bal, homes, afk, nick, c_rem, c_used, c_cnt)
+        })
+        .unwrap_or_else(|| (cfg.starting_balance, 0, false, name.clone(), base_cb, 0, 0));
+    let bal_short = format_money_compact(bal_raw, &cfg.currency_symbol);
+    let bal_full = format_money(bal_raw, &cfg.currency_symbol);
+    let payload_str = format!(
+        "nxvar:set_player\t{uid}\t{}\tnxessentials\trank={}\trank_prefix={}\tnick={}\tbalance={}\tbalance_full={}\tbalance_raw={bal_raw}\thomes={homes_count}\tmax_homes={max_homes}\tafk={afk}\tclaim_blocks={claim_rem}\tclaim_used={claim_used}\tclaims={claim_count}",
+        sanitize_nxvar_val(&name),
+        sanitize_nxvar_val(&rank_name),
+        sanitize_nxvar_val(&rank_prefix),
+        sanitize_nxvar_val(&nick),
+        sanitize_nxvar_val(&bal_short),
+        sanitize_nxvar_val(&bal_full),
+    );
+    let should_send = force
+        || STATE.lock().ok().is_some_and(|st| {
+            st.nxvar_last_player.get(&key).map(String::as_str) != Some(payload_str.as_str())
+        });
+    if !should_send {
+        return;
+    }
+    match pumpkin_plugin_api::host::ipc::send_ipc_message(
+        "nxcore".to_string(),
+        payload_str.clone().into_bytes(),
+    )
+    .await
+    {
+        Ok(Ok(reply)) if !ipc_reply_requests_reregister(&reply) => {
+            if let Ok(mut st) = STATE.lock() {
+                st.nxvar_last_player.insert(key, payload_str);
+            }
+        }
+        _ => reset_nxvars_cache(),
+    }
+}
+
 async fn push_nxvars_snapshot(server_ref: &Server, cfg: &EssentialsConfig) {
     let players = server_ref.get_all_players();
     if players.is_empty() {
         return;
     }
-    if !VARS_REGISTERED.load(Ordering::Relaxed) {
-        let reg = b"nxvar:register\tnxessentials\trank,rank_prefix,nick,balance,balance_raw,homes,max_homes,afk,warps,claim_blocks,claim_used,claims\tNXEssentials ranks, economy, homes, claims, and status".to_vec();
-        if let Ok(Ok(_)) =
-            pumpkin_plugin_api::host::ipc::send_ipc_message("nxcore".to_string(), reg).await
-        {
-            VARS_REGISTERED.store(true, Ordering::Relaxed);
-        } else {
-            return;
-        }
+    if !ensure_nxvars_registered().await {
+        return;
     }
-    let warps_count = STATE.lock().ok().map(|st| st.warps.len()).unwrap_or(0);
-    let warps_changed = STATE
-        .lock()
-        .ok()
-        .is_some_and(|mut st| {
-            if st.nxvar_last_warps == Some(warps_count) {
-                false
-            } else {
-                st.nxvar_last_warps = Some(warps_count);
-                true
-            }
-        });
-    if warps_changed {
-        let warps_msg = format!("nxvar:set_global\tnxessentials\twarps\t{warps_count}").into_bytes();
-        let _ = pumpkin_plugin_api::host::ipc::send_ipc_message("nxcore".to_string(), warps_msg).await;
-    }
-
+    push_nxvars_warps(false).await;
     for p in players {
-        let key = uuid_key(p.get_id());
-        let uid = uuid_hex(p.get_id());
-        let name = p.get_name();
-        let name_low = normalize_username(&name);
-        // Resolve rank data before locking STATE to avoid nested lock ordering.
-        let (rank_name, rank_prefix, rank_max_homes, rank_cb) = RANKS
-            .lock()
-            .ok()
-            .and_then(|rs| {
-                let r = rs.resolve_player(&name)?;
-                Some((r.name.clone(), r.prefix.clone(), r.max_homes, r.claim_blocks))
-            })
-            .unwrap_or_else(|| ("default".to_string(), String::new(), None, None));
-        let max_homes = match rank_max_homes {
-            Some(n) => n,
-            None if p.has_permission(perm_node("homes.vip")).await => cfg.vip_max_homes,
-            None => cfg.default_max_homes,
-        };
-        let base_cb = rank_cb.unwrap_or(cfg.default_claim_blocks);
-        let (bal_raw, homes_count, afk, nick, claim_rem, claim_used, claim_count) = STATE
-            .lock()
-            .ok()
-            .map(|st| {
-                let bal = eco_get_balance(&st.balances, &name, cfg.starting_balance);
-                let homes = st.homes.get(&uid).map(|m| m.len()).unwrap_or(0);
-                let afk = st.afk_players.contains(&key);
-                let nick = st
-                    .seen
-                    .get(&name_low)
-                    .map(|r| r.nick.clone())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| name.clone());
-                let (c_cnt, c_used, c_rem) = st.claims.claim_stats(&uid, &name, base_cb);
-                (bal, homes, afk, nick, c_rem, c_used, c_cnt)
-            })
-            .unwrap_or_else(|| (cfg.starting_balance, 0, false, name.clone(), base_cb, 0, 0));
-        let bal_fmt = format_money(bal_raw, &cfg.currency_symbol);
-        let payload_str = format!(
-            "nxvar:set_player\t{uid}\t{}\tnxessentials\trank={}\trank_prefix={}\tnick={}\tbalance={}\tbalance_raw={bal_raw}\thomes={homes_count}\tmax_homes={max_homes}\tafk={afk}\tclaim_blocks={claim_rem}\tclaim_used={claim_used}\tclaims={claim_count}",
-            sanitize_nxvar_val(&name),
-            sanitize_nxvar_val(&rank_name),
-            sanitize_nxvar_val(&rank_prefix),
-            sanitize_nxvar_val(&nick),
-            sanitize_nxvar_val(&bal_fmt),
-        );
-        let changed = STATE.lock().ok().is_some_and(|mut st| {
-            if st.nxvar_last_player.get(&key).map(String::as_str) == Some(payload_str.as_str()) {
-                false
-            } else {
-                st.nxvar_last_player.insert(key, payload_str.clone());
-                true
-            }
-        });
-        if changed {
-            let _ = pumpkin_plugin_api::host::ipc::send_ipc_message(
-                "nxcore".to_string(),
-                payload_str.into_bytes(),
-            )
-            .await;
-        }
+        push_nxvars_for_player(&p, cfg, false).await;
     }
 }
 
@@ -4073,10 +5527,21 @@ fn start_tick_task() {
         let mut ready: Vec<PendingTeleport> = Vec::new();
         let mut reminders: Vec<(Uuid, u64, u64)> = Vec::new();
         let mut auto_afk: Vec<UuidKey> = Vec::new();
+        let mut unforce: Vec<(String, i32, i32)> = Vec::new();
 
         if let Ok(mut st) = STATE.lock() {
             st.cooldowns.prune(now);
             st.tpa.prune(now);
+            let expired_chunks: Vec<(String, i32, i32)> = st
+                .temp_forced_chunks
+                .iter()
+                .filter(|(_, exp)| now >= **exp)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in expired_chunks {
+                st.temp_forced_chunks.remove(&key);
+                unforce.push(key);
+            }
 
             let keys: Vec<UuidKey> = st.pending_tps.keys().copied().collect();
             for key in keys {
@@ -4112,8 +5577,18 @@ fn start_tick_task() {
             }
         }
 
+        let had_unforce = !unforce.is_empty();
+        for (world_name, cx, cz) in unforce {
+            if let Some(w) = resolve_world(&server_ref, &world_name) {
+                w.set_chunk_force_loaded(cx, cz, false);
+            }
+        }
+        if had_unforce {
+            persist_temp_forced();
+        }
         for (uid, rem, total) in reminders {
             if let Some(p) = server_ref.get_player_by_uuid(uid) {
+                nxbar_hold(uid, rem.saturating_mul(1000).saturating_add(2500)).await;
                 p.show_actionbar(warmup_bar(rem, total, cfg.lang));
                 play_sound(&p, Sound::UiButtonClick, 0.25, 1.0 + (total.saturating_sub(rem) as f32) * 0.08);
             }
@@ -4346,6 +5821,10 @@ impl CommandHandler for DelHomeCmd {
 }
 
 async fn send_homes_list_page(player: &Player, page: usize, cfg: &EssentialsConfig) {
+    send_homes_list_page_mode(player, page, cfg, false).await;
+}
+
+async fn send_homes_list_page_mode(player: &Player, page: usize, cfg: &EssentialsConfig, refresh_in_place: bool) {
     let owner = uuid_hex(player.get_id());
     let max_homes = effective_max_homes(player, cfg).await;
     let mut entries: Vec<(String, Location)> = STATE
@@ -4355,8 +5834,8 @@ async fn send_homes_list_page(player: &Player, page: usize, cfg: &EssentialsConf
         .unwrap_or_default();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     if cfg.gui_enabled && cfg.homes_gui {
-        let (gui, menu) = build_homes_gui(&entries, page, cfg).await;
-        open_ess_gui(player, gui, menu).await;
+        let built = build_homes_gui(&entries, page, cfg).await;
+        open_ess_gui(player, built, refresh_in_place).await;
         return;
     }
     let names: Vec<String> = entries.into_iter().map(|(k, _)| k).collect();
@@ -4497,7 +5976,7 @@ impl CommandHandler for HubCmd {
             return Ok(0);
         };
         let bypass = has_bypass(&player).await;
-        if !check_cooldown(&player, "spawn", &cfg, bypass) {
+        if !check_cooldown(&player, "hub", &cfg, bypass) {
             return Ok(0);
         }
         queue_or_run_teleport(
@@ -4506,8 +5985,8 @@ impl CommandHandler for HubCmd {
             PendingTarget::Fixed {
                 loc,
                 label: "hub".into(),
-                bucket: "spawn",
-                cooldown_secs: effective_cooldown_secs(&player, "spawn", &cfg),
+                bucket: "hub",
+                cooldown_secs: effective_cooldown_secs(&player, "hub", &cfg),
             },
             &cfg,
             bypass,
@@ -4672,7 +6151,7 @@ impl CommandHandler for WarpCmd {
     }
 }
 
-async fn open_warps_gui_page(player: &Player, page: usize, cfg: &EssentialsConfig) {
+async fn open_warps_gui_page(player: &Player, page: usize, cfg: &EssentialsConfig, refresh_in_place: bool) {
     let raw_entries: Vec<(String, Location)> = STATE
         .lock()
         .ok()
@@ -4685,8 +6164,8 @@ async fn open_warps_gui_page(player: &Player, page: usize, cfg: &EssentialsConfi
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let (gui, menu) = build_warps_gui(&entries, page, cfg).await;
-    open_ess_gui(player, gui, menu).await;
+    let built = build_warps_gui(&entries, page, cfg).await;
+    open_ess_gui(player, built, refresh_in_place).await;
 }
 
 async fn send_warps_list_page(sender: &CommandSender, page: usize, cfg: &EssentialsConfig) {
@@ -4694,7 +6173,7 @@ async fn send_warps_list_page(sender: &CommandSender, page: usize, cfg: &Essenti
         && cfg.warps_gui
         && let Some(player) = sender.as_player()
     {
-        open_warps_gui_page(&player, page, cfg).await;
+        open_warps_gui_page(&player, page, cfg, false).await;
         return;
     }
     let raw_entries: Vec<(String, Location)> = STATE
@@ -5472,6 +6951,223 @@ impl CommandHandler for RulesCmd {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LinkKind {
+    Discord,
+    Store,
+}
+
+fn is_valid_http_url(raw: &str) -> bool {
+    let s = raw.trim();
+    (s.starts_with("https://") || s.starts_with("http://"))
+        && s.len() <= 256
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn send_link_component(cfg: &EssentialsConfig, kind: LinkKind) -> TextComponent {
+    let (label, url, missing_en, missing_id) = match kind {
+        LinkKind::Discord => (
+            "Discord",
+            cfg.discord_url.trim(),
+            "Discord invite link is not configured yet.",
+            "Link Discord belum diatur.",
+        ),
+        LinkKind::Store => (
+            "Store",
+            cfg.store_url.trim(),
+            "Store link is not configured yet.",
+            "Link store belum diatur.",
+        ),
+    };
+    if !is_valid_http_url(url) {
+        return prefix_badge()
+            .add_child(rgb_text("» ", COLOR_MUTED))
+            .add_child(rgb_text(tr(cfg.lang, missing_en, missing_id), COLOR_WARN));
+    }
+    let link_text = TextComponent::text(url)
+        .color_rgb(COLOR_ACCENT)
+        .underlined(true)
+        .bold(false)
+        .italic(false);
+    prefix_badge()
+        .add_child(rgb_text("» ", COLOR_MUTED))
+        .add_child(rgb_text(&format!("{label}: "), COLOR_CREAM))
+        .add_child(link_text)
+}
+
+fn send_link_message(sender: &CommandSender, cfg: &EssentialsConfig, kind: LinkKind) {
+    sender.send_message(send_link_component(cfg, kind));
+}
+
+fn send_info_chat_with(send: &mut dyn FnMut(TextComponent), server_ref: &Server, cfg: &EssentialsConfig) {
+    let online = server_ref.get_all_players().len();
+    let max_p = server_ref.get_max_players();
+    send(nx_header(&format!("{} Info", cfg.server_name)));
+    send(
+        rgb_text("  ◆ ", COLOR_ACCENT)
+            .add_child(rgb_text(tr(cfg.lang, "IP: ", "IP: "), COLOR_CREAM))
+            .add_child(rgb_text(&cfg.server_ip, COLOR_WHITE)),
+    );
+    if !cfg.server_version.trim().is_empty() {
+        send(
+            rgb_text("  ◆ ", COLOR_ACCENT)
+                .add_child(rgb_text(tr(cfg.lang, "Version: ", "Versi: "), COLOR_CREAM))
+                .add_child(rgb_text(&cfg.server_version, COLOR_WHITE)),
+        );
+    }
+    send(
+        rgb_text("  ◆ ", COLOR_ACCENT)
+            .add_child(rgb_text(tr(cfg.lang, "Players: ", "Pemain: "), COLOR_CREAM))
+            .add_child(rgb_text(&format!("{online}/{max_p}"), COLOR_DONE)),
+    );
+    for line in &cfg.info_lines {
+        send(rgb_text("  ", COLOR_MUTED).add_child(rgb_text(line, COLOR_MUTED)));
+    }
+    if is_valid_http_url(&cfg.discord_url) {
+        send(send_link_component(cfg, LinkKind::Discord));
+    }
+    if is_valid_http_url(&cfg.store_url) {
+        send(send_link_component(cfg, LinkKind::Store));
+    }
+}
+
+async fn open_info_gui(server_ref: &Server, player: &Player, cfg: &EssentialsConfig) {
+    let online = server_ref.get_all_players().len();
+    let max_p = server_ref.get_max_players();
+    let title_raw = format!("&l<gradient:#FFFFFF:#B784F7>{} Info</gradient>", cfg.server_name);
+    let mut body_lines = vec![
+        format!("&#9C94A8IP: &#FFFFFF{}", cfg.server_ip),
+    ];
+    if !cfg.server_version.trim().is_empty() {
+        body_lines.push(format!("&#9C94A8{}: &#D4B5FC{}", tr(cfg.lang, "Version", "Versi"), cfg.server_version));
+    }
+    body_lines.push(format!("&#9C94A8{}: &#86E0A3{online}&#9C94A8/{max_p}", tr(cfg.lang, "Online", "Online")));
+    for line in &cfg.info_lines {
+        body_lines.push(format!("&#F4F2F8{line}"));
+    }
+
+    let mut entries: Vec<(&str, &str, String)> = Vec::new();
+    if is_valid_http_url(&cfg.discord_url) {
+        entries.push(("__info_discord__", "&#B784F7Discord", cfg.discord_url.clone()));
+    }
+    if is_valid_http_url(&cfg.store_url) {
+        entries.push(("__info_store__", "&#F2C94CStore", cfg.store_url.clone()));
+    }
+    entries.push(("__info_rules__", "&#7DD3FCRules", tr(cfg.lang, "View server rules.", "Lihat aturan server.").to_string()));
+    entries.push(("__info_menu__", "&#86E0A3Menu", tr(cfg.lang, "Open server menu.", "Buka menu server.").to_string()));
+
+    if let Some(java_player) = player.as_java() {
+        let title_spans = raw_to_dialog_spans(&title_raw, COLOR_WHITE);
+        let body_spans = lines_to_dialog_spans(&body_lines, COLOR_CREAM);
+        let cols = 2u32;
+        let btn_w = 136u32;
+        let full_w = cols * btn_w + (cols - 1) * 4;
+        let divider = build_dialog_divider(full_w);
+        let body_item = DialogBodyItem {
+            id: "minecraft:nether_star".to_string(),
+            glint: true,
+        };
+        let buttons: Vec<DialogButton> = entries
+            .iter()
+            .map(|(id, label, tip)| DialogButton {
+                id: (*id).to_string(),
+                label: raw_to_dialog_spans(label, COLOR_WHITE),
+                tooltip: raw_to_dialog_spans(tip, COLOR_CREAM),
+            })
+            .collect();
+        let payload = build_multi_action_dialog_payload(
+            &title_spans,
+            1,
+            Some(&body_item),
+            &body_spans,
+            &divider,
+            &buttons,
+            tr(cfg.lang, "✖ Close", "✖ Tutup"),
+            tr(cfg.lang, "Click or press Esc.", "Klik atau tekan Esc."),
+            cols,
+            btn_w,
+        );
+        java_player.send_raw_packet(SHOW_DIALOG_PLAY_PACKET_ID, &payload);
+        return;
+    }
+
+    if let Some(bedrock_player) = player.as_bedrock() {
+        let base_white = crate::richtext::HexRgb {
+            r: COLOR_WHITE.r,
+            g: COLOR_WHITE.g,
+            b: COLOR_WHITE.b,
+        };
+        let title = crate::richtext::render_bedrock_legacy_animated(&title_raw, base_white, 0);
+        let content = body_lines
+            .iter()
+            .map(|l| crate::richtext::render_bedrock_legacy_animated(l, base_white, 0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let action_ids: Vec<String> = entries.iter().map(|(id, _, _)| (*id).to_string()).collect();
+        let buttons: Vec<SimpleFormButton> = entries
+            .iter()
+            .map(|(_, label, _)| SimpleFormButton {
+                text: TextComponent::text(&crate::richtext::render_bedrock_legacy_animated(label, base_white, 0)),
+                image: None,
+            })
+            .collect();
+        let form_id = bedrock_player
+            .open_form(Form::Simple(SimpleForm {
+                title: TextComponent::text(&title),
+                content: TextComponent::text(&content),
+                buttons,
+            }))
+            .await;
+        if let Ok(mut st) = STATE.lock() {
+            st.open_forms.insert(uuid_key(player.get_id()), (form_id, action_ids));
+        }
+        return;
+    }
+
+    send_info_chat_with(&mut |c| player.send_system_message(c, false), server_ref, cfg);
+}
+
+struct DiscordCmd;
+impl CommandHandler for DiscordCmd {
+    async fn handle(&self, sender: CommandSender, _server: Server, _args: ConsumedArgs) -> std::result::Result<i32, CommandError> {
+        if !has_perm(&sender, "discord").await {
+            return Err(CommandError::PermissionDenied);
+        }
+        let cfg = current_config();
+        send_link_message(&sender, &cfg, LinkKind::Discord);
+        Ok(1)
+    }
+}
+
+struct StoreCmd;
+impl CommandHandler for StoreCmd {
+    async fn handle(&self, sender: CommandSender, _server: Server, _args: ConsumedArgs) -> std::result::Result<i32, CommandError> {
+        if !has_perm(&sender, "store").await {
+            return Err(CommandError::PermissionDenied);
+        }
+        let cfg = current_config();
+        send_link_message(&sender, &cfg, LinkKind::Store);
+        Ok(1)
+    }
+}
+
+struct InfoCmd;
+impl CommandHandler for InfoCmd {
+    async fn handle(&self, sender: CommandSender, server_ref: Server, _args: ConsumedArgs) -> std::result::Result<i32, CommandError> {
+        if !has_perm(&sender, "info").await {
+            return Err(CommandError::PermissionDenied);
+        }
+        let cfg = current_config();
+        if let Some(player) = sender.as_player() {
+            play_sound(&player, Sound::UiButtonClick, 0.45, 1.05);
+            open_info_gui(&server_ref, &player, &cfg).await;
+        } else {
+            send_info_chat_with(&mut |c| sender.send_message(c), &server_ref, &cfg);
+        }
+        Ok(1)
+    }
+}
+
 struct EnderChestCmd;
 impl CommandHandler for EnderChestCmd {
     async fn handle(&self, sender: CommandSender, _server: Server, _args: ConsumedArgs) -> std::result::Result<i32, CommandError> {
@@ -5882,7 +7578,7 @@ impl CommandHandler for EssHelpCmd {
                 ("Travel", &[("spawn", "/spawn"), ("hub", "/hub"), ("warp", "/warp <name>"), ("warps", "/warps"), ("rtp", "/rtp"), ("back", "/back")]),
                 ("TPA", &[("tpa", "/tpa"), ("tpahere", "/tpahere"), ("tpaccept", "/tpaccept"), ("tpdeny", "/tpdeny"), ("tpcancel", "/tpcancel")]),
                 ("Economy", &[("balance", "/bal [player]"), ("pay", "/pay <player> <amount>"), ("baltop", "/baltop [page]")]),
-                ("Social", &[("pm", "/pm"), ("reply", "/r"), ("afk", "/afk"), ("ping", "/ping"), ("seen", "/seen"), ("near", "/near"), ("rules", "/rules")]),
+                ("Social", &[("pm", "/pm"), ("reply", "/r"), ("afk", "/afk"), ("ping", "/ping"), ("seen", "/seen"), ("near", "/near"), ("rules", "/rules"), ("info", "/info"), ("discord", "/discord"), ("store", "/store")]),
                 ("Tools", &[("kit", "/kits"), ("enderchest", "/ec (/enderchest)"), ("trash", "/trash (/disposal)"), ("hat", "/hat")]),
             ],
             Lang::Id => [
@@ -5891,7 +7587,7 @@ impl CommandHandler for EssHelpCmd {
                 ("Travel", &[("spawn", "/spawn"), ("hub", "/hub"), ("warp", "/warp <nama>"), ("warps", "/warps"), ("rtp", "/rtp"), ("back", "/back")]),
                 ("TPA", &[("tpa", "/tpa"), ("tpahere", "/tpahere"), ("tpaccept", "/tpaccept"), ("tpdeny", "/tpdeny"), ("tpcancel", "/tpcancel")]),
                 ("Ekonomi", &[("balance", "/bal [player]"), ("pay", "/pay <player> <jumlah>"), ("baltop", "/baltop [hal]")]),
-                ("Sosial", &[("pm", "/pm"), ("reply", "/r"), ("afk", "/afk"), ("ping", "/ping"), ("seen", "/seen"), ("near", "/near"), ("rules", "/rules")]),
+                ("Sosial", &[("pm", "/pm"), ("reply", "/r"), ("afk", "/afk"), ("ping", "/ping"), ("seen", "/seen"), ("near", "/near"), ("rules", "/rules"), ("info", "/info"), ("discord", "/discord"), ("store", "/store")]),
                 ("Alat", &[("kit", "/kits"), ("enderchest", "/ec (/enderchest)"), ("trash", "/trash (/disposal)"), ("hat", "/hat")]),
             ],
         };
@@ -6124,10 +7820,11 @@ fn sender_max_rank_priority(sender: &CommandSender) -> i32 {
     if sender_is_privileged_op4(sender) {
         return i32::MAX;
     }
+    let sender_uid = sender_uuid_hex(sender);
     RANKS
         .lock()
         .ok()
-        .map(|rs| rs.player_priority(&sender.get_name()))
+        .map(|rs| rs.player_priority(&sender_uid, &sender.get_name()))
         .unwrap_or(i32::MIN)
 }
 
@@ -6148,6 +7845,7 @@ impl CommandHandler for RankDeleteCmd {
             return Ok(0);
         };
         let is_op4 = sender_is_privileged_op4(&sender);
+        let sender_uid = sender_uuid_hex(&sender);
         let outcome = RANKS.lock().ok().map(|mut rs| {
             if rs.default_rank == name {
                 return Err("is_default");
@@ -6155,7 +7853,7 @@ impl CommandHandler for RankDeleteCmd {
             let Some(def) = rs.ranks.get(&name) else {
                 return Err("not_found");
             };
-            if !is_op4 && def.priority > rs.player_priority(&sender.get_name()) {
+            if !is_op4 && def.priority > rs.player_priority(&sender_uid, &sender.get_name()) {
                 return Err("too_high");
             }
             rs.ranks.remove(&name);
@@ -6269,8 +7967,9 @@ impl CommandHandler for RankSetPrefixCmd {
             clean_prefix(&raw_prefix)
         };
         let is_op4 = sender_is_privileged_op4(&sender);
+        let sender_uid = sender_uuid_hex(&sender);
         let res = RANKS.lock().ok().map(|mut rs| {
-            let caller_prio = rs.player_priority(&sender.get_name());
+            let caller_prio = rs.player_priority(&sender_uid, &sender.get_name());
             let Some(def) = rs.ranks.get_mut(&name) else { return Err("not_found") };
             if !is_op4 && def.priority > caller_prio {
                 return Err("too_high");
@@ -6321,8 +8020,9 @@ impl CommandHandler for RankSetPriorityCmd {
         };
         let prio = get_int_arg(&args, "priority").unwrap_or(0).clamp(-1000, 10_000);
         let is_op4 = sender_is_privileged_op4(&sender);
+        let sender_uid = sender_uuid_hex(&sender);
         let res = RANKS.lock().ok().map(|mut rs| {
-            let caller_prio = rs.player_priority(&sender.get_name());
+            let caller_prio = rs.player_priority(&sender_uid, &sender.get_name());
             let Some(def) = rs.ranks.get_mut(&name) else { return Err("not_found") };
             if !is_op4 && (def.priority > caller_prio || prio > caller_prio) {
                 return Err("too_high");
@@ -6369,8 +8069,9 @@ impl CommandHandler for RankSetOptionCmd {
             return Ok(0);
         };
         let is_op4 = sender_is_privileged_op4(&sender);
+        let sender_uid = sender_uuid_hex(&sender);
         let res = RANKS.lock().ok().map(|mut rs| {
-            let caller_prio = rs.player_priority(&sender.get_name());
+            let caller_prio = rs.player_priority(&sender_uid, &sender.get_name());
             let Some(def) = rs.ranks.get_mut(&name) else { return Err("not_found") };
             if !is_op4 && def.priority > caller_prio {
                 return Err("too_high");
@@ -6454,8 +8155,9 @@ impl CommandHandler for RankPermMutateCmd {
                 return Ok(0);
             }
         }
+        let sender_uid = sender_uuid_hex(&sender);
         let res = RANKS.lock().ok().map(|mut rs| {
-            let caller_prio = rs.player_priority(&sender.get_name());
+            let caller_prio = rs.player_priority(&sender_uid, &sender.get_name());
             let Some(def) = rs.ranks.get_mut(&name) else { return Err("not_found") };
             if !is_op4 && def.priority > caller_prio {
                 return Err("too_high");
@@ -6550,16 +8252,18 @@ impl CommandHandler for RankUserSetCmd {
             return Ok(0);
         };
         let is_op4 = sender_is_privileged_op4(&sender);
+        let sender_uid = sender_uuid_hex(&sender);
+        let target_uid = resolve_target_uuid_hex(&server_ref, &target_name);
         let outcome = RANKS.lock().ok().map(|mut rs| {
-            let caller_prio = rs.player_priority(&sender.get_name());
-            let target_prio = rs.player_priority(&target_name);
+            let caller_prio = rs.player_priority(&sender_uid, &sender.get_name());
+            let target_prio = rs.player_priority(&target_uid, &target_name);
             let Some(dest_rank) = rs.ranks.get(&rank_name) else {
                 return Err("not_found");
             };
             if !is_op4 && (dest_rank.priority > caller_prio || target_prio > caller_prio) {
                 return Err("too_high");
             }
-            rs.assignments.insert(lower.clone(), rank_name.clone());
+            rs.set_assignment(&target_uid, &target_name, rank_name.clone());
             Ok(())
         });
         match outcome {
@@ -6600,14 +8304,15 @@ impl CommandHandler for RankUserClearCmd {
         }
         let cfg = current_config();
         let target_name = get_string_arg(&args, "player").unwrap_or_default();
-        let lower = normalize_username(&target_name);
         let is_op4 = sender_is_privileged_op4(&sender);
+        let sender_uid = sender_uuid_hex(&sender);
+        let target_uid = resolve_target_uuid_hex(&server_ref, &target_name);
         let res = RANKS.lock().ok().map(|mut rs| {
-            let caller_prio = rs.player_priority(&sender.get_name());
-            if !is_op4 && rs.player_priority(&target_name) > caller_prio {
+            let caller_prio = rs.player_priority(&sender_uid, &sender.get_name());
+            if !is_op4 && rs.player_priority(&target_uid, &target_name) > caller_prio {
                 return Err("too_high");
             }
-            Ok(rs.assignments.remove(&lower).is_some())
+            Ok(rs.clear_assignment(&target_uid, &target_name))
         });
         let removed = match res {
             Some(Ok(r)) => r,
@@ -6639,14 +8344,15 @@ impl CommandHandler for RankUserClearCmd {
 
 struct RankUserInfoCmd;
 impl CommandHandler for RankUserInfoCmd {
-    async fn handle(&self, sender: CommandSender, _server: Server, args: ConsumedArgs) -> std::result::Result<i32, CommandError> {
+    async fn handle(&self, sender: CommandSender, server_ref: Server, args: ConsumedArgs) -> std::result::Result<i32, CommandError> {
         if !has_perm(&sender, "rank").await {
             return Err(CommandError::PermissionDenied);
         }
         let target_name = get_string_arg(&args, "player").unwrap_or_default();
+        let target_uid = resolve_target_uuid_hex(&server_ref, &target_name);
         let info = RANKS.lock().ok().map(|rs| {
-            let assigned = rs.assigned_rank_name(&target_name).map(str::to_string);
-            let effective = rs.resolve_player(&target_name).cloned();
+            let assigned = rs.assigned_rank_name(&target_uid, &target_name).map(str::to_string);
+            let effective = rs.resolve_player(&target_uid, &target_name).cloned();
             (assigned, effective)
         });
         let Some((assigned, effective)) = info else { return Ok(0) };
@@ -6684,6 +8390,7 @@ impl CommandHandler for EssAdminReloadCmd {
             warn!("NXEssentials: {w}");
         }
         let kit_store = load_or_create_kits(&dir).map_err(|err| err_cmd(&err))?;
+        let menu_cfg = load_or_create_menu(&dir).map_err(|err| err_cmd(&err))?;
         let perms_changed = STARTUP_PERMS
             .lock()
             .ok()
@@ -6694,6 +8401,9 @@ impl CommandHandler for EssAdminReloadCmd {
         }
         if let Ok(mut slot) = KITS.lock() {
             *slot = kit_store;
+        }
+        if let Ok(mut slot) = MENU_CFG.lock() {
+            *slot = Arc::new(menu_cfg);
         }
         refresh_all_identities(&server_ref, &cfg);
         let msg = if perms_changed {
@@ -6720,26 +8430,42 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
         let Ok(ev) = event.get() else { return };
         let cfg = current_config();
         let pid = ev.player.get_id();
+        let uid = uuid_hex(pid);
         let key = uuid_key(pid);
         let entity_id = ev.player.as_entity().get_id() as i32;
-        let lower = normalize_username(&ev.player.get_name());
+        let pname = ev.player.get_name();
+        let lower = normalize_username(&pname);
         let (is_first_join, saved_nick) = if let Ok(mut st) = STATE.lock() {
             st.entity_to_uuid.insert(entity_id, key);
             st.online_by_lower.insert(lower.clone(), pid);
             st.last_activity.insert(key, now_unix_secs());
             let prev = st.seen.get(&lower).cloned();
-            let created = eco_ensure_account(&mut st.balances, &ev.player.get_name(), cfg.starting_balance);
-            if created {
+            let bal_changed = eco_ensure_account(&mut st.balances, &uid, &pname, cfg.starting_balance);
+            if bal_changed {
                 st.dirty.balances = true;
                 st.invalidate_baltop();
+            }
+            if st.claims.migrate_bonus(&uid, &pname) {
+                st.dirty.claim_blocks = true;
             }
             (prev.is_none(), prev.map(|r| r.nick).unwrap_or_default())
         } else {
             (false, String::new())
         };
+        let rank_migrated = RANKS
+            .lock()
+            .ok()
+            .is_some_and(|mut rs| rs.migrate_assignment(&uid, &pname));
+        if rank_migrated {
+            persist_rank_assignments();
+        }
         apply_identity(&ev.player, &saved_nick, &cfg);
         update_seen_record(&ev.player, true, None);
         mark_dirty_seen();
+        if ensure_nxvars_registered().await {
+            push_nxvars_warps(false).await;
+            push_nxvars_for_player(&ev.player, &cfg, true).await;
+        }
         if is_first_join && cfg.spawn_on_first_join
             && let Some(loc) = resolve_spawn_location(&server_ref, &ev.player.get_world())
             && let Some(w) = resolve_world(&server_ref, &loc.world)
@@ -6748,12 +8474,13 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
                 .teleport((loc.x, loc.y, loc.z), Some(loc.yaw), Some(loc.pitch), w)
                 .await;
         }
+        ensure_join_menu_item(&ev.player, &current_menu()).await;
     }
 }
 
 struct LeaveHandler;
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
-    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
+    async fn handle(&self, _server_ref: Server, event: EventRef<'_, PlayerLeaveEvent>) {
         let Ok(ev) = event.get() else { return };
         let pid = ev.player.get_id();
         let key = uuid_key(pid);
@@ -6761,7 +8488,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
         let hex = uuid_hex(pid);
         let lower = normalize_username(&ev.player.get_name());
         update_seen_record(&ev.player, true, None);
-        if let Ok(mut st) = STATE.lock() {
+        let removed_core_gen = if let Ok(mut st) = STATE.lock() {
             st.pending_tps.remove(&key);
             st.rtp_in_flight.remove(&key);
             st.last_activity.remove(&key);
@@ -6770,7 +8497,8 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
             if st.online_by_lower.get(&lower).is_some_and(|&u| uuid_key(u) == key) {
                 st.online_by_lower.remove(&lower);
             }
-            st.open_guis.remove(&key);
+            let removed_core_gen = st.open_guis.remove(&key).map(|m| m.core_gen);
+            st.open_forms.remove(&key);
             st.suppress_closes.remove(&key);
             st.claim_sel.remove(&key);
             st.claim_last_click.remove(&key);
@@ -6781,17 +8509,28 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
             st.nxvar_last_player.remove(&key);
             st.tpa.clear_player(&hex);
             st.dirty.seen = true;
+            removed_core_gen
+        } else {
+            None
+        };
+        if let Some(core_gen) = removed_core_gen {
+            nxgui_close(pid, core_gen, true).await;
+        }
+        if let Ok(mut m) = MENU_OPEN_DEBOUNCE.lock() {
+            m.remove(&key);
         }
     }
 }
 
 struct DeathHandler;
 impl EventHandler<PlayerDeathEvent> for DeathHandler {
-    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerDeathEvent>) {
+    async fn handle(&self, _server_ref: Server, event: EventRef<'_, PlayerDeathEvent>) {
         let Ok(ev) = event.get() else { return };
+        let key = uuid_key(ev.player.get_id());
         let loc = player_location(&ev.player);
         if let Ok(mut st) = STATE.lock() {
-            st.last_back.insert(uuid_key(ev.player.get_id()), loc);
+            st.pending_tps.remove(&key);
+            st.last_back.insert(key, loc);
         }
     }
 }
@@ -6816,6 +8555,34 @@ impl EventHandler<PlayerRespawnEvent> for RespawnHandler {
     }
 }
 
+fn spawn_cancel_particles(player: &Player, cfg: &EssentialsConfig) {
+    if !cfg.tp_animation_enabled {
+        return;
+    }
+    let world = player.get_world();
+    let center = player.get_position();
+    let is_bedrock = player.as_bedrock().is_some();
+    let warn_bytes = dust_packet_bytes(0xF27D8F, 0.95);
+    for (idx, pt) in build_burst_ring(center, (cfg.tp_animation_radius * 0.85).max(1.0))
+        .into_iter()
+        .enumerate()
+    {
+        let pos = (pt.x, pt.y, pt.z);
+        if is_bedrock {
+            if idx % 2 == 0 {
+                player.spawn_particles(Particle::Smoke, pos, 1, (0.04, 0.08, 0.04), 0.02);
+            }
+        } else {
+            world.spawn_particle_raw(Particle::Dust, true, pos, (0.0, 0.0, 0.0), 0.0, 1, &warn_bytes);
+        }
+    }
+    if is_bedrock {
+        player.spawn_particles(Particle::Smoke, (center.0, center.1 + 0.9, center.2), 10, (0.4, 0.6, 0.4), 0.03);
+    } else {
+        world.spawn_particle_raw(Particle::Smoke, true, (center.0, center.1 + 0.9, center.2), (0.4, 0.6, 0.4), 0.03, 12, &[]);
+    }
+}
+
 struct MoveHandler;
 impl EventHandler<PlayerMoveEvent> for MoveHandler {
     async fn handle(&self, server_ref: Server, event: EventRef<'_, PlayerMoveEvent>) {
@@ -6824,19 +8591,21 @@ impl EventHandler<PlayerMoveEvent> for MoveHandler {
         let cfg = current_config();
         let moved_for_afk = moved_beyond(ev.from_position, ev.to_position, AFK_MOVE_THRESHOLD);
         let now = now_unix_secs();
-        let (cancel_tp, was_afk) = if let Ok(mut st) = STATE.lock() {
-            let cancel_tp = if cfg.cancel_on_move && st.pending_tps.contains_key(&key) {
+        let (cancel_tp, had_circle, was_afk) = if let Ok(mut st) = STATE.lock() {
+            let (cancel_tp, had_circle) = if cfg.cancel_on_move && st.pending_tps.contains_key(&key) {
                 let cur_world = ev.player.get_world().get_name();
                 let hit = st.pending_tps.get(&key).is_some_and(|req| {
                     req.origin_world != cur_world
                         || moved_beyond(req.origin_pos, ev.to_position, MOVE_CANCEL_THRESHOLD)
                 });
                 if hit {
-                    st.pending_tps.remove(&key);
+                    let removed = st.pending_tps.remove(&key);
+                    (true, removed.is_some_and(|r| r.show_circle))
+                } else {
+                    (false, false)
                 }
-                hit
             } else {
-                false
+                (false, false)
             };
             let was_afk = if moved_for_afk {
                 st.last_activity.insert(key, now);
@@ -6846,11 +8615,14 @@ impl EventHandler<PlayerMoveEvent> for MoveHandler {
             } else {
                 false
             };
-            (cancel_tp, was_afk)
+            (cancel_tp, had_circle, was_afk)
         } else {
-            (false, false)
+            (false, false, false)
         };
         if cancel_tp {
+            if had_circle {
+                spawn_cancel_particles(&ev.player, &cfg);
+            }
             play_sound(&ev.player, Sound::BlockNoteBlockBass, 0.5, 0.8);
             send_err(
                 &ev.player,
@@ -6890,16 +8662,21 @@ impl EventHandler<EntityDamageEvent> for DamageHandler {
         if !cfg.cancel_on_damage {
             return;
         }
-        let cancelled_uid = if let Ok(mut st) = STATE.lock() {
+        let cancelled = if let Ok(mut st) = STATE.lock() {
             st.entity_to_uuid.get(&ev.entity_id).copied().and_then(|key| {
-                st.pending_tps.remove(&key).map(|req| req.uuid)
+                st.pending_tps
+                    .remove(&key)
+                    .map(|req| (req.uuid, req.show_circle))
             })
         } else {
             None
         };
-        if let Some(uid) = cancelled_uid
+        if let Some((uid, had_circle)) = cancelled
             && let Some(p) = server_ref.get_player_by_uuid(uid)
         {
+            if had_circle {
+                spawn_cancel_particles(&p, &cfg);
+            }
             play_sound(&p, Sound::BlockNoteBlockBass, 0.5, 0.8);
             send_err(
                 &p,
@@ -6945,8 +8722,9 @@ impl EventHandler<PlayerPermissionCheckEvent> for PermissionCheckHandler {
             let _ = event.set(ev);
             return;
         }
+        let uid = uuid_hex(ev.player.get_id());
         let decision = RANKS.lock().ok().and_then(|rs| {
-            rs.resolve_player(&ev.player.get_name())
+            rs.resolve_player(&uid, &ev.player.get_name())
                 .and_then(|r| r.check_permission(&ev.permission))
         });
         if let Some(allowed) = decision {
@@ -6964,13 +8742,14 @@ impl EventHandler<PlayerChatEvent> for ChatHandler {
             return;
         }
         mark_active(&ev.player, &server_ref, true);
+        let uid = uuid_hex(ev.player.get_id());
         let uname = ev.player.get_name();
         let lower = normalize_username(&uname);
         let (prefix, sep) = RANKS
             .lock()
             .ok()
             .and_then(|rs| {
-                let def = rs.resolve_player(&uname)?;
+                let def = rs.resolve_player(&uid, &uname)?;
                 Some((def.prefix.clone(), rs.prefix_separator.clone()))
             })
             .unwrap_or_default();
@@ -7241,7 +9020,9 @@ impl CommandSuggestionHandler for RankUserSuggest {
         }
         if let Ok(rs) = RANKS.lock() {
             for user in rs.assignments.keys() {
-                names.push(user.clone());
+                if !is_eco_uuid_hex(user) {
+                    names.push(user.clone());
+                }
             }
         }
         build_suggestions(&request, names, false)
@@ -7423,6 +9204,7 @@ impl Plugin for NxEssentialsPlugin {
             }
             Err(err) => warn!("{err} (path: {}); using default rank store.", data_dir.display()),
         }
+        migrate_legacy_stores_from_seen(&data_dir);
         match load_or_create_kits(&data_dir) {
             Ok(store) => {
                 if let Ok(mut slot) = KITS.lock() {
@@ -7430,6 +9212,20 @@ impl Plugin for NxEssentialsPlugin {
                 }
             }
             Err(err) => warn!("{err} (path: {}); using default kit store.", data_dir.display()),
+        }
+        match load_or_create_menu(&data_dir) {
+            Ok(menu_cfg) => {
+                if let Ok(mut slot) = MENU_CFG.lock() {
+                    *slot = Arc::new(menu_cfg);
+                }
+            }
+            Err(err) => warn!("{err} (path: {}); using default menu config.", data_dir.display()),
+        }
+        let stale_forced = load_temp_forced(&data_dir);
+        if !stale_forced.is_empty()
+            && let Ok(mut st) = STATE.lock()
+        {
+            st.temp_forced_chunks.extend(stale_forced);
         }
 
         let active_cfg = current_config();
@@ -7522,7 +9318,13 @@ impl Plugin for NxEssentialsPlugin {
             .await;
         context
             .register_command(
-                Command::new(&["setwarp".to_string()], "Create or update a server warp")
+                Command::new(&["menu".to_string(), "nxmenu".to_string()], "Open the server navigation menu").execute(MenuCmd),
+                perm_node("menu"),
+            )
+            .await;
+        context
+            .register_command(
+                Command::new(&["setwarp".to_string(), "warpset".to_string()], "Create or update a server warp")
                     .then(
                         CommandNode::argument("name", &ArgumentType::String(StringType::SingleWord))
                             .suggest(WarpSuggest)
@@ -7681,6 +9483,24 @@ impl Plugin for NxEssentialsPlugin {
             .register_command(
                 Command::new(&["rules".to_string()], "View server rules").execute(RulesCmd),
                 perm_node("rules"),
+            )
+            .await;
+        context
+            .register_command(
+                Command::new(&["discord".to_string()], "View the server Discord link").execute(DiscordCmd),
+                perm_node("discord"),
+            )
+            .await;
+        context
+            .register_command(
+                Command::new(&["store".to_string()], "View the server store link").execute(StoreCmd),
+                perm_node("store"),
+            )
+            .await;
+        context
+            .register_command(
+                Command::new(&["info".to_string(), "serverinfo".to_string()], "Open server info GUI").execute(InfoCmd),
+                perm_node("info"),
             )
             .await;
 
@@ -7899,7 +9719,74 @@ impl Plugin for NxEssentialsPlugin {
         // Economy
         context
             .register_command(
-                Command::new(&["balance".to_string(), "bal".to_string(), "money".to_string()], "Check balance")
+                Command::new(&["balance".to_string(), "bal".to_string(), "money".to_string()], "Check or manage balances")
+                    .then(
+                        CommandNode::literal("add").then(
+                            CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                                .suggest(EcoAccountSuggest)
+                                .then(
+                                    CommandNode::argument("amount", &ArgumentType::Long((Some(1), Some(i64::MAX))))
+                                        .suggest(StaticSuggest(&["100", "500", "1000", "5000"]))
+                                        .execute(EcoMutateCmd(EcoAction::Give)),
+                                ),
+                        ),
+                    )
+                    .then(
+                        CommandNode::literal("give").then(
+                            CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                                .suggest(EcoAccountSuggest)
+                                .then(
+                                    CommandNode::argument("amount", &ArgumentType::Long((Some(1), Some(i64::MAX))))
+                                        .suggest(StaticSuggest(&["100", "500", "1000", "5000"]))
+                                        .execute(EcoMutateCmd(EcoAction::Give)),
+                                ),
+                        ),
+                    )
+                    .then(
+                        CommandNode::literal("take").then(
+                            CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                                .suggest(EcoAccountSuggest)
+                                .then(
+                                    CommandNode::argument("amount", &ArgumentType::Long((Some(1), Some(i64::MAX))))
+                                        .suggest(StaticSuggest(&["100", "500", "1000", "5000"]))
+                                        .execute(EcoMutateCmd(EcoAction::Take)),
+                                ),
+                        ),
+                    )
+                    .then(
+                        CommandNode::literal("remove").then(
+                            CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                                .suggest(EcoAccountSuggest)
+                                .then(
+                                    CommandNode::argument("amount", &ArgumentType::Long((Some(1), Some(i64::MAX))))
+                                        .suggest(StaticSuggest(&["100", "500", "1000", "5000"]))
+                                        .execute(EcoMutateCmd(EcoAction::Take)),
+                                ),
+                        ),
+                    )
+                    .then(
+                        CommandNode::literal("set").then(
+                            CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                                .suggest(EcoAccountSuggest)
+                                .then(
+                                    CommandNode::argument("amount", &ArgumentType::Long((Some(0), Some(i64::MAX))))
+                                        .suggest(StaticSuggest(&["0", "100", "1000", "5000"]))
+                                        .execute(EcoMutateCmd(EcoAction::Set)),
+                                ),
+                        ),
+                    )
+                    .then(
+                        CommandNode::literal("reset").then(
+                            CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                                .suggest(EcoAccountSuggest)
+                                .execute(EcoMutateCmd(EcoAction::Reset)),
+                        ),
+                    )
+                    .then(
+                        CommandNode::literal("top")
+                            .then(CommandNode::argument("page", &ArgumentType::Integer((Some(1), Some(1000)))).execute(BaltopCmd(true)))
+                            .execute(BaltopCmd(false)),
+                    )
                     .then(CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord)).suggest(EcoAccountSuggest).execute(BalanceCmd(true)))
                     .execute(BalanceCmd(false)),
                 perm_node("balance"),
@@ -7930,6 +9817,17 @@ impl Plugin for NxEssentialsPlugin {
             .await;
         let eco_cmd = Command::new(&["eco".to_string(), "economy".to_string()], "Manage player balances")
             .then(
+                CommandNode::literal("add").then(
+                    CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                        .suggest(EcoAccountSuggest)
+                        .then(
+                            CommandNode::argument("amount", &ArgumentType::Long((Some(1), Some(i64::MAX))))
+                                .suggest(StaticSuggest(&["100", "500", "1000", "5000"]))
+                                .execute(EcoMutateCmd(EcoAction::Give)),
+                        ),
+                ),
+            )
+            .then(
                 CommandNode::literal("give").then(
                     CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
                         .suggest(EcoAccountSuggest)
@@ -7942,6 +9840,17 @@ impl Plugin for NxEssentialsPlugin {
             )
             .then(
                 CommandNode::literal("take").then(
+                    CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                        .suggest(EcoAccountSuggest)
+                        .then(
+                            CommandNode::argument("amount", &ArgumentType::Long((Some(1), Some(i64::MAX))))
+                                .suggest(StaticSuggest(&["100", "500", "1000", "5000"]))
+                                .execute(EcoMutateCmd(EcoAction::Take)),
+                        ),
+                ),
+            )
+            .then(
+                CommandNode::literal("remove").then(
                     CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
                         .suggest(EcoAccountSuggest)
                         .then(
@@ -8095,7 +10004,7 @@ impl Plugin for NxEssentialsPlugin {
         context.register_event_handler::<EntityDamageEvent, _>(DamageHandler, EventPriority::Lowest, true);
         context.register_event_handler::<PlayerChatEvent, _>(ChatHandler, EventPriority::Low, true);
         context.register_event_handler::<PlayerCommandPreprocessEvent, _>(CommandPreprocessHandler, EventPriority::Normal, true);
-        context.register_event_handler::<PlayerPermissionCheckEvent, _>(PermissionCheckHandler, EventPriority::Normal, false);
+        context.register_event_handler::<PlayerPermissionCheckEvent, _>(PermissionCheckHandler, EventPriority::High, true);
         context.register_event_handler::<PlayerInteractEvent, _>(ClaimInteractHandler, EventPriority::High, true);
         context.register_event_handler::<PlayerInteractEntityEvent, _>(ClaimInteractEntityHandler, EventPriority::High, true);
         context.register_event_handler::<BlockBreakEvent, _>(ClaimBreakHandler, EventPriority::High, true);
@@ -8111,7 +10020,11 @@ impl Plugin for NxEssentialsPlugin {
         context.register_event_handler::<EntityExplodeEvent, _>(ClaimEntityExplodeHandler, EventPriority::High, true);
         context.register_event_handler::<BlockExplodeEvent, _>(ClaimBlockExplodeHandler, EventPriority::High, true);
         context.register_event_handler::<EntityDamageByEntityEvent, _>(ClaimPvpHandler, EventPriority::High, true);
+        context.register_event_handler::<PlayerDropItemEvent, _>(MenuDropHandler, EventPriority::Normal, true);
+        context.register_event_handler::<DialogClickActionEvent, _>(MenuDialogClickHandler, EventPriority::Normal, true);
+        context.register_event_handler::<BedrockFormResponseEvent, _>(MenuBedrockFormHandler, EventPriority::Normal, false);
         context.register_event_handler::<InventoryClickEvent, _>(EssGuiClickHandler, EventPriority::Normal, true);
+        context.register_event_handler::<InventoryDragEvent, _>(EssGuiDragHandler, EventPriority::High, true);
         context.register_event_handler::<InventoryCloseEvent, _>(EssGuiCloseHandler, EventPriority::Normal, false);
 
         start_tick_task();
@@ -8127,11 +10040,104 @@ impl Plugin for NxEssentialsPlugin {
         {
             scheduler::cancel_task(task_id);
         }
+        if let Ok(mut slot) = CIRCLE_TASK_ID.lock()
+            && let Some(task_id) = slot.take()
+        {
+            scheduler::cancel_task(task_id);
+        }
         persist_warps();
         persist_spawn();
         persist_hub();
         flush_dirty(true);
         Ok(())
+    }
+
+    async fn handle_ipc_message(
+        &self,
+        _sender: String,
+        message: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let text = std::str::from_utf8(&message).map_err(|_| "invalid utf-8".to_string())?;
+        let parts: Vec<&str> = text.split('\t').collect();
+        let cfg = current_config();
+        let reply = match parts.as_slice() {
+            ["eco:info"] => format!(
+                "ok\t{}\t{}\t{}\t{}",
+                sanitize_nxvar_val(&cfg.currency_symbol),
+                sanitize_nxvar_val(&cfg.currency_name),
+                cfg.economy_enabled,
+                cfg.max_balance
+            ),
+            ["eco:get", raw_uid, raw_name] => {
+                if !cfg.economy_enabled {
+                    "err\tdisabled".to_string()
+                } else {
+                    let uid = raw_uid.trim().to_ascii_lowercase();
+                    let name = raw_name.trim();
+                    let bal = STATE
+                        .lock()
+                        .ok()
+                        .map(|st| eco_get_balance(&st.balances, &uid, name, cfg.starting_balance))
+                        .unwrap_or(0);
+                    format!("ok\t{bal}\t{}", sanitize_nxvar_val(&cfg.currency_symbol))
+                }
+            }
+            ["eco:withdraw", raw_uid, raw_name, raw_amt] => {
+                if !cfg.economy_enabled {
+                    "err\tdisabled".to_string()
+                } else if let Ok(amount) = raw_amt.trim().parse::<i64>()
+                    && amount > 0
+                {
+                    let uid = raw_uid.trim().to_ascii_lowercase();
+                    let name = raw_name.trim();
+                    let res = STATE.lock().ok().map(|mut st| {
+                        eco_withdraw(&mut st.balances, &uid, name, amount, cfg.starting_balance)
+                    });
+                    match res {
+                        Some(Ok(next)) => {
+                            mark_dirty_balances();
+                            format!("ok\t{next}\t{amount}")
+                        }
+                        Some(Err(code)) => format!("err\t{code}"),
+                        None => "err\tstate_locked".to_string(),
+                    }
+                } else {
+                    "err\tinvalid_amount".to_string()
+                }
+            }
+            ["eco:deposit", raw_uid, raw_name, raw_amt] => {
+                if !cfg.economy_enabled {
+                    "err\tdisabled".to_string()
+                } else if let Ok(amount) = raw_amt.trim().parse::<i64>()
+                    && amount > 0
+                {
+                    let uid = raw_uid.trim().to_ascii_lowercase();
+                    let name = raw_name.trim();
+                    let res = STATE.lock().ok().map(|mut st| {
+                        eco_deposit_delta(
+                            &mut st.balances,
+                            &uid,
+                            name,
+                            amount,
+                            cfg.starting_balance,
+                            cfg.max_balance,
+                        )
+                    });
+                    match res {
+                        Some(Ok((next, delta))) => {
+                            mark_dirty_balances();
+                            format!("ok\t{next}\t{delta}")
+                        }
+                        Some(Err(code)) => format!("err\t{code}"),
+                        None => "err\tstate_locked".to_string(),
+                    }
+                } else {
+                    "err\tinvalid_amount".to_string()
+                }
+            }
+            _ => return Err("unknown ipc command".to_string()),
+        };
+        Ok(reply.into_bytes())
     }
 }
 

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const CONFIG_VERSION: u32 = 6;
+pub const CONFIG_VERSION: u32 = 13;
 pub const PERM_NAMESPACE: &str = "nxessentials";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -109,9 +109,10 @@ pub const PERM_SPECS: &[PermSpec] = &[
     PermSpec { key: "setspawn", default: PermRule::Op(2), description: "Use /setspawn and /spawn set" },
     PermSpec { key: "hub", default: PermRule::Allow, description: "Use /hub and /lobby" },
     PermSpec { key: "sethub", default: PermRule::Op(2), description: "Use /sethub and /hub set" },
+    PermSpec { key: "menu", default: PermRule::Allow, description: "Use /menu server navigation GUI" },
     PermSpec { key: "warp", default: PermRule::Allow, description: "Use /warp" },
     PermSpec { key: "warps", default: PermRule::Allow, description: "Use /warps" },
-    PermSpec { key: "setwarp", default: PermRule::Op(2), description: "Use /setwarp" },
+    PermSpec { key: "setwarp", default: PermRule::Op(2), description: "Use /setwarp and /warpset" },
     PermSpec { key: "delwarp", default: PermRule::Op(2), description: "Use /delwarp" },
     PermSpec { key: "rtp", default: PermRule::Allow, description: "Use /rtp" },
     PermSpec { key: "back", default: PermRule::Allow, description: "Use /back" },
@@ -128,6 +129,9 @@ pub const PERM_SPECS: &[PermSpec] = &[
     PermSpec { key: "seen", default: PermRule::Allow, description: "Use /seen" },
     PermSpec { key: "near", default: PermRule::Allow, description: "Use /near" },
     PermSpec { key: "rules", default: PermRule::Allow, description: "Use /rules" },
+    PermSpec { key: "discord", default: PermRule::Allow, description: "Use /discord" },
+    PermSpec { key: "store", default: PermRule::Allow, description: "Use /store" },
+    PermSpec { key: "info", default: PermRule::Allow, description: "Use /info and /serverinfo" },
     PermSpec { key: "enderchest", default: PermRule::Allow, description: "Use /enderchest and /ec" },
     PermSpec { key: "trash", default: PermRule::Allow, description: "Use /trash and /disposal" },
     PermSpec { key: "hat", default: PermRule::Allow, description: "Use /hat" },
@@ -152,7 +156,7 @@ pub const PERM_SPECS: &[PermSpec] = &[
     PermSpec { key: "balance.others", default: PermRule::Allow, description: "Check another player's balance" },
     PermSpec { key: "pay", default: PermRule::Allow, description: "Send money with /pay" },
     PermSpec { key: "baltop", default: PermRule::Allow, description: "View richest players with /baltop" },
-    PermSpec { key: "eco", default: PermRule::Op(2), description: "Manage player balances with /eco" },
+    PermSpec { key: "eco", default: PermRule::Op(2), description: "Manage player balances with /eco and /balance add|give|take|remove|set|reset" },
     PermSpec { key: "claim", default: PermRule::Allow, description: "Claim land with golden shovel and manage /claim" },
     PermSpec { key: "claim.blocks.others", default: PermRule::Op(2), description: "View another player's claim blocks" },
     PermSpec { key: "claim.admin", default: PermRule::Op(2), description: "Manage claim blocks, delete claims, and bypass protection" },
@@ -329,8 +333,16 @@ pub struct EssentialsConfig {
     pub warmup_secs: u64,
     pub cancel_on_move: bool,
     pub cancel_on_damage: bool,
+    pub tp_animation_enabled: bool,
+    pub tp_animation_rtp: bool,
+    pub tp_animation_tpa: bool,
+    pub tp_animation_color: String,
+    pub tp_animation_accent_color: String,
+    pub tp_animation_radius: f64,
+    pub tp_animation_bypass_secs: u64,
     pub home_cooldown_secs: u64,
     pub spawn_cooldown_secs: u64,
+    pub hub_cooldown_secs: u64,
     pub warp_cooldown_secs: u64,
     pub back_cooldown_secs: u64,
     pub tpa_cooldown_secs: u64,
@@ -347,6 +359,10 @@ pub struct EssentialsConfig {
     pub rtp_avoid_rivers: bool,
     pub rtp_respect_world_border: bool,
     pub rtp_center_spawn: bool,
+    pub rtp_flat_radius: i32,
+    pub rtp_flat_max_delta: i32,
+    pub rtp_prefer_loaded_chunks: bool,
+    pub rtp_loaded_chunks_only: bool,
     pub afk_enabled: bool,
     pub afk_auto_secs: u64,
     pub afk_broadcast: bool,
@@ -390,6 +406,12 @@ pub struct EssentialsConfig {
     pub homes_gui_title: String,
     pub claims_gui_title: String,
     pub baltop_gui_title: String,
+    pub server_name: String,
+    pub server_ip: String,
+    pub server_version: String,
+    pub discord_url: String,
+    pub store_url: String,
+    pub info_lines: Vec<String>,
     pub permissions: HashMap<String, PermRule>,
 }
 
@@ -403,8 +425,16 @@ impl Default for EssentialsConfig {
             warmup_secs: 3,
             cancel_on_move: true,
             cancel_on_damage: true,
+            tp_animation_enabled: true,
+            tp_animation_rtp: true,
+            tp_animation_tpa: true,
+            tp_animation_color: "#B784F7".into(),
+            tp_animation_accent_color: "#FFFFFF".into(),
+            tp_animation_radius: 2.2,
+            tp_animation_bypass_secs: 3,
             home_cooldown_secs: 3,
             spawn_cooldown_secs: 3,
+            hub_cooldown_secs: 3,
             warp_cooldown_secs: 3,
             back_cooldown_secs: 5,
             tpa_cooldown_secs: 5,
@@ -421,6 +451,10 @@ impl Default for EssentialsConfig {
             rtp_avoid_rivers: true,
             rtp_respect_world_border: true,
             rtp_center_spawn: true,
+            rtp_flat_radius: 3,
+            rtp_flat_max_delta: 1,
+            rtp_prefer_loaded_chunks: true,
+            rtp_loaded_chunks_only: false,
             afk_enabled: true,
             afk_auto_secs: 300,
             afk_broadcast: true,
@@ -469,6 +503,14 @@ impl Default for EssentialsConfig {
             homes_gui_title: "<gradient:#FFFFFF:#B784F7>Homes</gradient>".into(),
             claims_gui_title: "<gradient:#FFFFFF:#B784F7>Claims</gradient>".into(),
             baltop_gui_title: "<gradient:#FFFFFF:#B784F7>Top Balances</gradient>".into(),
+            server_name: "My Server".into(),
+            server_ip: "play.example.com".into(),
+            server_version: "Java 26.4.1 | Bedrock 1.26.70".into(),
+            discord_url: String::new(),
+            store_url: String::new(),
+            info_lines: vec![
+                "Survival SMP with Land Claims, Economy, Quests, Skills, and Trading.".into(),
+            ],
             permissions: default_permissions(),
         }
     }
@@ -520,6 +562,12 @@ impl EssentialsConfig {
             .map(|r| format!("\"{}\"", escape_toml_string(r)))
             .collect::<Vec<_>>()
             .join(", ");
+        let info_lines = self
+            .info_lines
+            .iter()
+            .map(|r| format!("\"{}\"", escape_toml_string(r)))
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut perm_lines = String::new();
         for spec in PERM_SPECS {
             perm_lines.push_str(&format!(
@@ -544,9 +592,19 @@ impl EssentialsConfig {
              warmup_secs = {}\n\
              cancel_on_move = {}\n\
              cancel_on_damage = {}\n\
+             # Spell-circle cast animation shown under the player during warmup\n\
+             tp_animation_enabled = {}\n\
+             tp_animation_rtp = {}\n\
+             tp_animation_tpa = {}\n\
+             tp_animation_color = \"{}\"\n\
+             tp_animation_accent_color = \"{}\"\n\
+             tp_animation_radius = {}\n\
+             # Seconds of cast animation for bypass/OP players (0 = instant)\n\
+             tp_animation_bypass_secs = {}\n\
              # Cooldowns in seconds (0 disables)\n\
              home_cooldown_secs = {}\n\
              spawn_cooldown_secs = {}\n\
+             hub_cooldown_secs = {}\n\
              warp_cooldown_secs = {}\n\
              back_cooldown_secs = {}\n\
              tpa_cooldown_secs = {}\n\
@@ -569,6 +627,13 @@ impl EssentialsConfig {
              respect_world_border = {}\n\
              # true samples around world spawn; false samples around (0, 0)\n\
              center_spawn = {}\n\
+             # Require flat surrounding ground around /rtp destination (0 disables flat check)\n\
+             flat_radius = {}\n\
+             flat_max_delta = {}\n\
+             # Prefer chunks already loaded in server RAM before loading/generating new chunks\n\
+             prefer_loaded_chunks = {}\n\
+             # If true, /rtp never loads or generates unloaded chunks (may stay closer on solo servers)\n\
+             loaded_chunks_only = {}\n\
              \n\
              [afk]\n\
              enabled = {}\n\
@@ -631,6 +696,15 @@ impl EssentialsConfig {
              claims_title = \"{}\"\n\
              baltop_title = \"{}\"\n\
              \n\
+             [links]\n\
+             # Shown in /info, /discord, and /store (leave URL empty to mark unconfigured)\n\
+             server_name = \"{}\"\n\
+             server_ip = \"{}\"\n\
+             server_version = \"{}\"\n\
+             discord_url = \"{}\"\n\
+             store_url = \"{}\"\n\
+             info_lines = [{}]\n\
+             \n\
              [permissions]\n\
              # Default access per nxessentials:<node>: \"allow\", \"deny\", or \"op:0\"..\"op:4\"\n\
              # Changes in this section apply after restarting the server\n\
@@ -642,8 +716,16 @@ impl EssentialsConfig {
             self.warmup_secs,
             self.cancel_on_move,
             self.cancel_on_damage,
+            self.tp_animation_enabled,
+            self.tp_animation_rtp,
+            self.tp_animation_tpa,
+            escape_toml_string(&self.tp_animation_color),
+            escape_toml_string(&self.tp_animation_accent_color),
+            self.tp_animation_radius,
+            self.tp_animation_bypass_secs,
             self.home_cooldown_secs,
             self.spawn_cooldown_secs,
+            self.hub_cooldown_secs,
             self.warp_cooldown_secs,
             self.back_cooldown_secs,
             self.tpa_cooldown_secs,
@@ -660,6 +742,10 @@ impl EssentialsConfig {
             self.rtp_avoid_rivers,
             self.rtp_respect_world_border,
             self.rtp_center_spawn,
+            self.rtp_flat_radius,
+            self.rtp_flat_max_delta,
+            self.rtp_prefer_loaded_chunks,
+            self.rtp_loaded_chunks_only,
             self.afk_enabled,
             self.afk_auto_secs,
             self.afk_broadcast,
@@ -703,6 +789,12 @@ impl EssentialsConfig {
             escape_toml_string(&self.homes_gui_title),
             escape_toml_string(&self.claims_gui_title),
             escape_toml_string(&self.baltop_gui_title),
+            escape_toml_string(&self.server_name),
+            escape_toml_string(&self.server_ip),
+            escape_toml_string(&self.server_version),
+            escape_toml_string(&self.discord_url),
+            escape_toml_string(&self.store_url),
+            info_lines,
             perm_lines,
         )
     }
@@ -757,6 +849,47 @@ impl EssentialsConfig {
                         self.cancel_on_damage = v;
                     }
                 }
+                ("teleport", "tp_animation_enabled") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.tp_animation_enabled = v;
+                    }
+                }
+                ("teleport", "tp_animation_rtp") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.tp_animation_rtp = v;
+                    }
+                }
+                ("teleport", "tp_animation_tpa") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.tp_animation_tpa = v;
+                    }
+                }
+                ("teleport", "tp_animation_color") => {
+                    let s = strip_quotes(val);
+                    let hex = s.trim().trim_start_matches('#');
+                    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        self.tp_animation_color = format!("#{}", hex.to_ascii_uppercase());
+                    }
+                }
+                ("teleport", "tp_animation_accent_color") => {
+                    let s = strip_quotes(val);
+                    let hex = s.trim().trim_start_matches('#');
+                    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        self.tp_animation_accent_color = format!("#{}", hex.to_ascii_uppercase());
+                    }
+                }
+                ("teleport", "tp_animation_radius") => {
+                    if let Ok(v) = val.parse::<f64>()
+                        && v.is_finite()
+                    {
+                        self.tp_animation_radius = v.clamp(1.2, 4.0);
+                    }
+                }
+                ("teleport", "tp_animation_bypass_secs") => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        self.tp_animation_bypass_secs = v.min(10);
+                    }
+                }
                 ("teleport", "home_cooldown_secs") => {
                     if let Ok(v) = val.parse::<u64>() {
                         self.home_cooldown_secs = v.min(3600);
@@ -765,6 +898,11 @@ impl EssentialsConfig {
                 ("teleport", "spawn_cooldown_secs") => {
                     if let Ok(v) = val.parse::<u64>() {
                         self.spawn_cooldown_secs = v.min(3600);
+                    }
+                }
+                ("teleport", "hub_cooldown_secs") => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        self.hub_cooldown_secs = v.min(3600);
                     }
                 }
                 ("teleport", "warp_cooldown_secs") => {
@@ -846,6 +984,26 @@ impl EssentialsConfig {
                 ("rtp", "center_spawn") => {
                     if let Ok(v) = val.parse::<bool>() {
                         self.rtp_center_spawn = v;
+                    }
+                }
+                ("rtp", "flat_radius") => {
+                    if let Ok(v) = val.parse::<i32>() {
+                        self.rtp_flat_radius = v.clamp(0, 8);
+                    }
+                }
+                ("rtp", "flat_max_delta") => {
+                    if let Ok(v) = val.parse::<i32>() {
+                        self.rtp_flat_max_delta = v.clamp(0, 4);
+                    }
+                }
+                ("rtp", "prefer_loaded_chunks") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.rtp_prefer_loaded_chunks = v;
+                    }
+                }
+                ("rtp", "loaded_chunks_only") => {
+                    if let Ok(v) = val.parse::<bool>() {
+                        self.rtp_loaded_chunks_only = v;
                     }
                 }
                 ("afk", "enabled") => {
@@ -1074,6 +1232,33 @@ impl EssentialsConfig {
                         self.baltop_gui_title = t;
                     }
                 }
+                ("links", "server_name") => {
+                    let t = strip_quotes(val);
+                    if !t.trim().is_empty() {
+                        self.server_name = t;
+                    }
+                }
+                ("links", "server_ip") => {
+                    let t = strip_quotes(val);
+                    if !t.trim().is_empty() {
+                        self.server_ip = t;
+                    }
+                }
+                ("links", "server_version") => {
+                    self.server_version = strip_quotes(val);
+                }
+                ("links", "discord_url") => {
+                    self.discord_url = strip_quotes(val).trim().to_string();
+                }
+                ("links", "store_url") => {
+                    self.store_url = strip_quotes(val).trim().to_string();
+                }
+                ("links", "info_lines") => {
+                    let parsed = parse_string_array(val);
+                    if !parsed.is_empty() {
+                        self.info_lines = parsed;
+                    }
+                }
                 ("permissions", _) => {
                     let perm_key = strip_quotes(key);
                     if PERM_SPECS.iter().any(|spec| spec.key == perm_key)
@@ -1220,5 +1405,48 @@ mod tests {
         assert_eq!(cfg.max_bonus_blocks, 100_000_000);
         assert_eq!(cfg.perm_rule("hub"), PermRule::Allow);
         assert_eq!(cfg.perm_rule("sethub"), PermRule::Op(2));
+    }
+
+    #[test]
+    fn tp_animation_config_roundtrip_and_clamps() {
+        let mut cfg = EssentialsConfig::default();
+        assert!(cfg.tp_animation_enabled);
+        assert!(cfg.tp_animation_rtp);
+        assert!(cfg.tp_animation_tpa);
+        assert_eq!(cfg.tp_animation_color, "#B784F7");
+        assert_eq!(cfg.tp_animation_accent_color, "#FFFFFF");
+        assert_eq!(cfg.tp_animation_radius, 2.2);
+        assert_eq!(cfg.tp_animation_bypass_secs, 3);
+        cfg.parse_into(
+            "[teleport]\n\
+             tp_animation_enabled = true\n\
+             tp_animation_rtp = true\n\
+             tp_animation_tpa = false\n\
+             tp_animation_color = \"#55ffff\"\n\
+             tp_animation_accent_color = \"bad\"\n\
+             tp_animation_radius = 9.0\n\
+             tp_animation_bypass_secs = 25\n",
+        );
+        assert!(!cfg.tp_animation_tpa);
+        assert_eq!(cfg.tp_animation_color, "#55FFFF");
+        assert_eq!(cfg.tp_animation_accent_color, "#FFFFFF");
+        assert_eq!(cfg.tp_animation_radius, 4.0);
+        assert_eq!(cfg.tp_animation_bypass_secs, 10);
+
+        let mut reparsed = EssentialsConfig::default();
+        reparsed.parse_into(&cfg.to_toml());
+        assert_eq!(reparsed.tp_animation_color, "#55FFFF");
+        assert_eq!(reparsed.tp_animation_radius, 4.0);
+        assert_eq!(reparsed.tp_animation_bypass_secs, 10);
+        assert!(!reparsed.tp_animation_tpa);
+        assert_eq!(cfg.rtp_flat_radius, 3);
+        assert_eq!(cfg.rtp_flat_max_delta, 1);
+        assert!(cfg.rtp_prefer_loaded_chunks);
+        assert!(!cfg.rtp_loaded_chunks_only);
+        cfg.parse_into("[rtp]\nprefer_loaded_chunks = false\nloaded_chunks_only = true\n");
+        let mut rtp_reparsed = EssentialsConfig::default();
+        rtp_reparsed.parse_into(&cfg.to_toml());
+        assert!(!rtp_reparsed.rtp_prefer_loaded_chunks);
+        assert!(rtp_reparsed.rtp_loaded_chunks_only);
     }
 }

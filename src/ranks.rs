@@ -219,10 +219,43 @@ const RANKS_HEADER: &str = r#"#  _   ___  ______             _
 # Edit this file and run /nxe reload, or manage ranks in-game with /rank
 "#;
 
+pub fn is_uuid_hex(raw: &str) -> bool {
+    raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn normalize_uuid_hex(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if is_uuid_hex(&trimmed) {
+        trimmed
+    } else {
+        String::new()
+    }
+}
+
 impl RankStore {
-    pub fn resolve_player(&self, username: &str) -> Option<&RankDef> {
+    pub fn assigned_rank_name(&self, uuid_hex: &str, username: &str) -> Option<&str> {
+        let uid = normalize_uuid_hex(uuid_hex);
+        if !uid.is_empty()
+            && let Some(r) = self
+                .assignments
+                .get(&uid)
+                .filter(|r| self.ranks.contains_key(r.as_str()))
+        {
+            return Some(r.as_str());
+        }
         let lower = username.trim().to_ascii_lowercase();
-        if let Some(rank_name) = self.assignments.get(&lower)
+        if !lower.is_empty() {
+            return self
+                .assignments
+                .get(&lower)
+                .filter(|r| self.ranks.contains_key(r.as_str()))
+                .map(String::as_str);
+        }
+        None
+    }
+
+    pub fn resolve_player(&self, uuid_hex: &str, username: &str) -> Option<&RankDef> {
+        if let Some(rank_name) = self.assigned_rank_name(uuid_hex, username)
             && let Some(def) = self.ranks.get(rank_name)
         {
             return Some(def);
@@ -230,16 +263,52 @@ impl RankStore {
         self.ranks.get(&self.default_rank)
     }
 
-    pub fn assigned_rank_name(&self, username: &str) -> Option<&str> {
-        let lower = username.trim().to_ascii_lowercase();
-        self.assignments
-            .get(&lower)
-            .filter(|r| self.ranks.contains_key(r.as_str()))
-            .map(String::as_str)
+    pub fn player_priority(&self, uuid_hex: &str, username: &str) -> i32 {
+        self.resolve_player(uuid_hex, username)
+            .map(|r| r.priority)
+            .unwrap_or(0)
     }
 
-    pub fn player_priority(&self, username: &str) -> i32 {
-        self.resolve_player(username).map(|r| r.priority).unwrap_or(0)
+    pub fn migrate_assignment(&mut self, uuid_hex: &str, username: &str) -> bool {
+        let uid = normalize_uuid_hex(uuid_hex);
+        let lower = username.trim().to_ascii_lowercase();
+        if uid.is_empty() || lower.is_empty() || lower == uid {
+            return false;
+        }
+        if self.assignments.contains_key(&uid) {
+            return false;
+        }
+        if let Some(rank) = self.assignments.remove(&lower) {
+            self.assignments.insert(uid, rank);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_assignment(&mut self, uuid_hex: &str, username: &str, rank_name: String) {
+        let uid = normalize_uuid_hex(uuid_hex);
+        let lower = username.trim().to_ascii_lowercase();
+        if !uid.is_empty() {
+            if !lower.is_empty() && lower != uid {
+                self.assignments.remove(&lower);
+            }
+            self.assignments.insert(uid, rank_name);
+        } else if !lower.is_empty() {
+            self.assignments.insert(lower, rank_name);
+        }
+    }
+
+    pub fn clear_assignment(&mut self, uuid_hex: &str, username: &str) -> bool {
+        let uid = normalize_uuid_hex(uuid_hex);
+        let lower = username.trim().to_ascii_lowercase();
+        let mut removed = false;
+        if !uid.is_empty() {
+            removed |= self.assignments.remove(&uid).is_some();
+        }
+        if !lower.is_empty() && lower != uid {
+            removed |= self.assignments.remove(&lower).is_some();
+        }
+        removed
     }
 
     pub fn sorted_ranks(&self) -> Vec<&RankDef> {
@@ -736,7 +805,7 @@ mod tests {
 
         assert_eq!(reparsed.default_rank, "default");
         assert_eq!(reparsed.prefix_separator, " ");
-        let got = reparsed.resolve_player("BlueZek").expect("vip rank");
+        let got = reparsed.resolve_player("", "BlueZek").expect("vip rank");
         assert_eq!(got.name, "vip");
         assert_eq!(got.prefix, "&#F2C94C[VIP]");
         assert_eq!(got.priority, 10);
@@ -771,8 +840,8 @@ mod tests {
     fn missing_assigned_rank_falls_back_to_default() {
         let mut store = RankStore::default();
         store.assignments.insert("alice".into(), "deleted_rank".into());
-        assert_eq!(store.assigned_rank_name("alice"), None);
-        assert_eq!(store.resolve_player("alice").map(|r| r.name.as_str()), Some("default"));
+        assert_eq!(store.assigned_rank_name("", "alice"), None);
+        assert_eq!(store.resolve_player("", "alice").map(|r| r.name.as_str()), Some("default"));
     }
 
     #[test]
@@ -788,12 +857,32 @@ mod tests {
         assert!(!warnings.is_empty());
         assert_eq!(store.default_rank, "default");
         assert!(store.ranks["default"].permissions.is_empty());
-        assert_eq!(store.resolve_player("newbie").unwrap().check_permission("nxessentials:fly"), None);
+        assert_eq!(store.resolve_player("", "newbie").unwrap().check_permission("nxessentials:fly"), None);
 
         assert!(wildcard_matches("*", "anything"));
         assert!(wildcard_matches("nxessentials:*", "NXESSENTIALS:FLY"));
         assert!(wildcard_matches("nxessentials:kit.*", "nxessentials:kit.starter"));
         assert!(!wildcard_matches("nxessentials:kit*", "nxessentials:kit.admin"));
         assert!(!wildcard_matches("kit*", "kit.admin"));
+    }
+
+    #[test]
+    fn assignment_uuid_migration_set_and_clear() {
+        let uid = "26d7e723e3fa32bc8443fa158ebad012";
+        let other = "eeaf5b3db09e3d7ba29dd7b432b6dbf0";
+        let mut store = RankStore::default();
+        store.ranks.insert("vip".into(), RankDef::empty("vip"));
+        store.parse_assignments("bluezek\tvip\n");
+        assert!(store.migrate_assignment(uid, "BlueZek"));
+        assert!(!store.assignments.contains_key("bluezek"));
+        assert_eq!(store.assigned_rank_name(uid, "RenamedZek"), Some("vip"));
+        assert_eq!(store.assigned_rank_name(other, "BlueZek"), None);
+
+        let mut reparsed = RankStore::default();
+        reparsed.ranks.insert("vip".into(), RankDef::empty("vip"));
+        reparsed.parse_assignments(&store.serialize_assignments());
+        assert_eq!(reparsed.assigned_rank_name(uid, "RenamedZek"), Some("vip"));
+        assert!(reparsed.clear_assignment(uid, "RenamedZek"));
+        assert_eq!(reparsed.assigned_rank_name(uid, "RenamedZek"), None);
     }
 }
